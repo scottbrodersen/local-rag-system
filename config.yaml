@@ -16,7 +16,7 @@ chunking:
 # Embedding settings
 embedding:
   api_url: http://localhost:9931/v1    # llama.cpp embeddings endpoint
-  model: nomic-embed-text-v1.5         # model identifier
+  model: embed-model                   # llama.cpp model alias (models.ini section name)
   batch_size: 32                       # number of texts to embed in one API call
   sparse: true                         # generate sparse vectors for keyword search
 

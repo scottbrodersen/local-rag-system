@@ -24,6 +24,7 @@ Thumbs.db
 
 # Qdrant data
 qdrant_data/
+.test_qdrant_data/
 
 # Local config
 models.ini

@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from dataclasses import dataclass
 from typing import ClassVar
 
-from src.chunking.models import Chunk, PageChunk
-
+from src.ingest.chunking.models import Chunk, PageChunk
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-_SENTENCE_END_RE: re.Pattern[str] = re.compile(
-    r"(?<=[.!?])\s+(?=[A-Z\"']|\d)"
-)
+_SENTENCE_END_RE: re.Pattern[str] = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"']|\d)")
 
 
 @dataclass
@@ -27,12 +25,6 @@ class SplitterConfig:
     chunk_size: int = 500
     overlap: int = 50
     max_chunk_size: int = 1000
-
-    # --- heading_aware specific ------------------------------------------
-    # Minimum amount of text between two consecutive headings to treat
-    # the region as a single chunk.  Prevents creating tiny chunks from
-    # pages with many headings.
-    min_heading_chunk_size: int = 50
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +37,9 @@ class BaseStrategy:
 
     name: str
 
-    def split_text(self, text: str, headings: list[str], cfg: SplitterConfig) -> list[str]:
+    def split_text(
+        self, text: str, headings: list[str], cfg: SplitterConfig
+    ) -> list[str]:
         """Split *text* into chunks, optionally guided by *headings*."""
         raise NotImplementedError
 
@@ -64,16 +58,24 @@ class HeadingAwareStrategy(BaseStrategy):
     2. For each section, try to fit it into a single chunk up to
        ``chunk_size``.  If a section is too long, fall back to size-based
        splitting within that section.
-    3. When concatenating consecutive sections into one chunk, keep
-       ``overlap`` characters of the previous chunk.
+    3. When a chunk is flushed, the next chunk starts with up to
+       ``overlap`` characters from the previous chunk's tail, so
+       consecutive chunks share context at their boundary (the same
+       semantics the cross-page overlap in ``TextSplitter._finalize_chunks``
+       applies between pages).
     """
 
     name = "heading_aware"
 
     # Pattern to detect heading markers in extracted text
+    # These patterns anchor to the start of a line and look for specific
+    # heading prefixes — no length cap needed since they require structured
+    # markers (keywords, numbers, Roman numerals), not arbitrary text.
     HEADING_MARKERS: ClassVar[list[re.Pattern[str]]] = [
         re.compile(r"^\s*chapter\s+\d*", re.IGNORECASE),
         re.compile(r"^\s*section\s+\d*", re.IGNORECASE),
+        re.compile(r"^\s*appendix\s+[A-Z0-9]*", re.IGNORECASE),
+        re.compile(r"^\s*part\s+[A-Z0-9]*", re.IGNORECASE),
         re.compile(r"^\s*\d+\.\s+\w", re.IGNORECASE),
         re.compile(r"^\s*[IVXLC]+\.?\s+\w", re.IGNORECASE),
         re.compile(r"^\s*\d+\.\d+\.\s+\w", re.IGNORECASE),
@@ -130,8 +132,9 @@ class HeadingAwareStrategy(BaseStrategy):
             return False
         # Match against known headings from PDFProcessor
         for h in known_headings:
-            if stripped.startswith(h[:40]):  # prefix match
+            if h and stripped.startswith(h[:40]):  # prefix match
                 return True
+        # todo: why bother?
         # Also check regex patterns
         for pat in HeadingAwareStrategy.HEADING_MARKERS:
             if pat.match(stripped):
@@ -141,10 +144,38 @@ class HeadingAwareStrategy(BaseStrategy):
     def _merge_to_chunks(
         self, sections: list[tuple[str, str]], cfg: SplitterConfig
     ) -> list[str]:
-        """Merge sections into fixed-size chunks with overlap."""
+        """Merge sections into fixed-size chunks with overlap.
+
+        When ``cfg.overlap > 0``, the tail of each emitted chunk (up to
+        ``cfg.overlap`` characters) is prepended to the next chunk so
+        consecutive chunks share context at their boundary.  The tail is
+        computed with :meth:`TextSplitter._get_overlap` — the same helper
+        used by ``_finalize_chunks`` — so the cross-page pass recognises
+        chunks that already carry the overlap and does not apply it twice.
+        """
         chunks: list[str] = []
         buffer: list[str] = []
         buffer_len = 0
+
+        def emit(chunk_text: str) -> None:
+            """Append a chunk, prepending the overlap tail of the
+            previously emitted chunk (if any)."""
+            chunk_text = chunk_text.strip()
+            if not chunk_text:
+                return
+            if chunks and cfg.overlap > 0:
+                overlap_text = TextSplitter._get_overlap(chunks[-1], cfg.overlap)
+                if overlap_text and not chunk_text.startswith(overlap_text):
+                    chunk_text = overlap_text + "\n" + chunk_text
+            chunks.append(chunk_text)
+
+        def flush_buffer() -> None:
+            """Flush the accumulated section buffer as one chunk."""
+            nonlocal buffer, buffer_len
+            if buffer:
+                emit("\n".join(buffer))
+                buffer = []
+                buffer_len = 0
 
         for heading, body in sections:
             # Prepend heading if present
@@ -155,17 +186,12 @@ class HeadingAwareStrategy(BaseStrategy):
 
             # If this section alone exceeds max_chunk_size, split it
             if len(full_text) > cfg.max_chunk_size:
-                # Flush buffer first
-                if buffer:
-                    chunk_text = "\n".join(buffer)
-                    if chunk_text.strip():
-                        chunks.append(chunk_text.strip())
-                    buffer = []
-                    buffer_len = 0
-
-                # Split the large section into size-based chunks
-                sub_chunks = _split_by_size(full_text, cfg)
-                chunks.extend(sub_chunks)
+                # Flush buffer first, then emit the size-based sub-chunks
+                # (they participate in the overlap chain like any other
+                # consecutive chunks).
+                flush_buffer()
+                for sub_chunk in _split_by_size(full_text, cfg):
+                    emit(sub_chunk)
                 continue
 
             # Try to add to current buffer
@@ -183,18 +209,12 @@ class HeadingAwareStrategy(BaseStrategy):
                     buffer_len = len(full_text)
             else:
                 # Flush buffer as a chunk
-                if buffer:
-                    chunk_text = "\n".join(buffer).strip()
-                    if chunk_text:
-                        chunks.append(chunk_text)
+                flush_buffer()
                 buffer = [full_text]
                 buffer_len = len(full_text)
 
         # Flush remaining
-        if buffer:
-            chunk_text = "\n".join(buffer).strip()
-            if chunk_text:
-                chunks.append(chunk_text)
+        flush_buffer()
 
         return chunks
 
@@ -287,8 +307,7 @@ class TextSplitter:
         strategy = self.config.strategy
         if strategy not in self._STRATEGIES:
             raise ValueError(
-                f"Unknown strategy '{strategy}'. "
-                f"Available: {list(self._STRATEGIES)}"
+                f"Unknown strategy '{strategy}'. Available: {list(self._STRATEGIES)}"
             )
         self._strategy = self._STRATEGIES[strategy]
 
@@ -309,39 +328,66 @@ class TextSplitter:
         list[Chunk]
             Flattened list of chunks with auto-generated IDs.
         """
-        all_chunk_texts: list[tuple[str, str, int, str]] = []
+        # Group pages by file and compute file hashes
+        file_hashes: dict[str, str] = {}
+        all_chunk_texts: list[tuple[str, str, int, str, str]] = []
 
         for page in pages:
+            fp = page.file_path
+            if fp not in file_hashes:
+                file_hashes[fp] = self._compute_file_hash(fp)
             page_chunks = self._strategy.split_text(
                 page.text, page.headings, self.config
             )
             for chunk_text in page_chunks:
                 all_chunk_texts.append(
-                    (page.file_path, page.text, page.page_number, chunk_text)
+                    (fp, page.text, page.page_number, chunk_text, file_hashes[fp])
                 )
 
         # Apply overlap and assign IDs
         return self._finalize_chunks(all_chunk_texts)
 
+    @staticmethod
+    def _compute_file_hash(file_path: str) -> str:
+        """Compute SHA-256 hash of a file's contents."""
+        h = hashlib.sha256()
+        try:
+            with open(file_path, "rb") as f:
+                while True:
+                    block = f.read(8192)
+                    if not block:
+                        break
+                    h.update(block)
+        except (OSError, FileNotFoundError):
+            return ""
+        return h.hexdigest()
+
     def split_single_page(self, page: PageChunk) -> list[Chunk]:
         """Split a single page and return ``Chunk`` objects."""
+        file_hash = self._compute_file_hash(page.file_path)
         texts = self._strategy.split_text(page.text, page.headings, self.config)
-        return self._build_chunks(page, texts)
+        return self._build_chunks(page, texts, file_hash=file_hash)
+
+    @staticmethod
+    def _compute_content_hash(text: str) -> str:
+        """Compute a short SHA-256 hash of the chunk text."""
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _build_chunks(
-        self, page: PageChunk, texts: list[str]
+        self, page: PageChunk, texts: list[str], file_hash: str = ""
     ) -> list[Chunk]:
         """Convert raw text lists to ``Chunk`` objects with IDs."""
         chunks: list[Chunk] = []
         for idx, text in enumerate(texts):
+            content_hash = self._compute_content_hash(text)
             chunk_id = str(
                 uuid.uuid5(
                     uuid.NAMESPACE_URL,
-                    f"{page.file_path}/{page.page_number}/{idx}",
+                    f"{page.file_path}/{page.page_number}/{idx}:{content_hash}",
                 )
             )
             chunks.append(
@@ -351,29 +397,31 @@ class TextSplitter:
                     file_path=page.file_path,
                     page_number=page.page_number,
                     chunk_index=idx,
+                    file_hash=file_hash,
                 )
             )
         return chunks
 
     def _finalize_chunks(
-        self, items: list[tuple[str, str, int, str]]
+        self, items: list[tuple[str, str, int, str, str]]
     ) -> list[Chunk]:
         """Build final ``Chunk`` list with overlap applied between pages."""
         cfg = self.config
         chunks: list[Chunk] = []
         global_index = 0
 
-        for file_path, full_page_text, page_number, chunk_text in items:
+        for file_path, full_page_text, page_number, chunk_text, file_hash in items:
             # Apply overlap: prepend tail of previous chunk
             if chunks and cfg.overlap > 0 and chunks[-1].text:
                 overlap_text = self._get_overlap(chunks[-1].text, cfg.overlap)
                 if overlap_text and not chunk_text.startswith(overlap_text):
                     chunk_text = overlap_text + "\n" + chunk_text
 
+            content_hash = self._compute_content_hash(chunk_text)
             chunk_id = str(
                 uuid.uuid5(
                     uuid.NAMESPACE_URL,
-                    f"{file_path}/{page_number}/{global_index}",
+                    f"{file_path}/{page_number}/{global_index}:{content_hash}",
                 )
             )
             chunks.append(
@@ -383,6 +431,7 @@ class TextSplitter:
                     file_path=file_path,
                     page_number=page_number,
                     chunk_index=global_index,
+                    file_hash=file_hash,
                 )
             )
             global_index += 1
@@ -472,6 +521,13 @@ def _split_by_size(text: str, cfg: SplitterConfig) -> list[str]:
     text_len = len(text)
 
     while start < text_len:
+        # Skip leading whitespace at the start of each iteration
+        # to avoid slowly crawling through whitespace-only regions
+        while start < text_len and text[start] in " \t\n\r\f\v":
+            start += 1
+        if start >= text_len:
+            break
+
         # Calculate end position
         end = start + cfg.chunk_size
 
@@ -504,6 +560,15 @@ def _split_by_size(text: str, cfg: SplitterConfig) -> list[str]:
         chunk = text[start:break_pos].strip()
         if chunk:
             chunks.append(chunk)
+        else:
+            # Chunk was all whitespace — skip to next non-whitespace char
+            # to avoid slowly crawling through whitespace char by char
+            next_content = next(
+                (i for i, c in enumerate(text[start:], start) if not c.isspace()),
+                text_len,
+            )
+            start = next_content
+            continue
 
         start = break_pos
 

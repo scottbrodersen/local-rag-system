@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vector-ingest-agent"
+version = "0.1.0"
+description = "RAG Chunking Pipeline — ingest PDFs into Qdrant"
+requires-python = ">=3.11"
+dependencies = [
+    "qdrant-client",
+    "pydantic",
+    "pydantic-settings[yaml]",
+    "pdfplumber",
+    "openai",
+]
+
+[project.scripts]
+rag-ingest = "src.ingest.pipeline:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+namespaces = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

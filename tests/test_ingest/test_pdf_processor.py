@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 
-from src.chunking.models import PageChunk
-from src.chunking.pdf_processor import PDFProcessor
-
+from src.ingest.chunking.models import PageChunk
+from src.ingest.chunking.pdf_processor import PDFProcessor
 
 # ------------------------------------------------------------------
 # Fixtures
 # ------------------------------------------------------------------
+
 
 @pytest.fixture
 def sample_pdf_path():
@@ -150,14 +149,127 @@ class TestPDFProcessorExtractText:
             processor.extract_text("/nonexistent/path/file.pdf")
 
     def test_corrupt_file_raises(self):
-        """Pass a non-PDF file and expect a ValueError."""
+        """A non-PDF file raises pdfplumber's PdfminerException.
+
+        Verified against the installed pdfplumber/pdfminer.six: a malformed
+        file raises ``pdfplumber.utils.exceptions.PdfminerException``
+        wrapping pdfminer's ``PDFSyntaxError``.  Neither is a
+        ``ValueError``.
+        """
+        from pdfminer.pdfexceptions import PDFException
+        from pdfplumber.utils.exceptions import PdfminerException
+
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False, mode="w") as f:
             f.write("this is not a pdf")
             f.flush()
             corrupt_path = f.name
         try:
             processor = PDFProcessor()
-            with pytest.raises((ValueError, Exception)):
+            with pytest.raises(PdfminerException) as exc_info:
                 processor.extract_text(corrupt_path)
+            # The underlying pdfminer error (PDFSyntaxError here) is wrapped.
+            assert isinstance(exc_info.value.args[0], PDFException)
         finally:
             os.unlink(corrupt_path)
+
+
+# ------------------------------------------------------------------
+# _extract_headings line-grouping tests
+# ------------------------------------------------------------------
+
+
+class _FakePage:
+    """Minimal ``pdfplumber.Page`` stand-in.
+
+    ``_extract_headings`` only uses ``page.extract_words()``, so a real
+    page (with exact per-word boxes) is not needed.
+    """
+
+    def __init__(self, words: list[dict]) -> None:
+        self._words = words
+
+    def extract_words(self) -> list[dict]:
+        return self._words
+
+
+def _word(text, top, height, bottom, fontname="Helvetica"):
+    """Build a pdfplumber-style word dict."""
+    return {
+        "text": text,
+        "top": top,
+        "height": height,
+        "bottom": bottom,
+        "fontname": fontname,
+    }
+
+
+class TestExtractHeadingsGrouping:
+    """Tests for the line-grouping step of PDFProcessor._extract_headings."""
+
+    def test_bottom_not_carried_over_between_line_groups(self):
+        """``current_bottom`` must reset per line group.
+
+        Layout (y increases downward):
+
+        * ``Title``  — tall bold word, box extends far down (bottom 195).
+        * ``Small``  — small bold line whose true bottom (115) is *above*
+          the title's bottom, i.e. inside the title's box.
+        * ``HeadingC`` — real heading: the gap above it measured from
+          ``Small``'s true bottom is 200 - 115 = 85, far above the
+          threshold (body height 10).
+        """
+        words = [
+            _word(
+                "Title", top=100.0, height=95.0, bottom=195.0, fontname="Helvetica-Bold"
+            ),
+            _word(
+                "Small", top=110.0, height=5.0, bottom=115.0, fontname="Helvetica-Bold"
+            ),
+            _word(
+                "HeadingC",
+                top=200.0,
+                height=8.0,
+                bottom=208.0,
+                fontname="Helvetica-Bold",
+            ),
+        ]
+        # Body words (non-candidates) make 10 the modal height, so the
+        # heading-gap threshold is 10.0.
+        words += [
+            _word(f"w{i}", top=250.0 + i, height=10.0, bottom=260.0 + i)
+            for i in range(8)
+        ]
+
+        headings = PDFProcessor._extract_headings(_FakePage(words))
+
+        # ``Small`` is correctly suppressed (negative gap vs the title),
+        # but ``HeadingC`` has a real 85px gap above it.
+        assert headings == ["Title", "HeadingC"]
+
+    def test_group_bottom_uses_max_of_own_words(self):
+        """The fix keeps the per-group ``max()`` (not just the first
+        word's bottom), so a tall word later in the same line still
+        extends the group's bottom.
+
+        Line 1: short word (bottom 105) followed, in the same line, by a
+        tall word (bottom 250).  Line 2 sits 10px below the tall word's
+        bottom — a gap of exactly 10 is *not* > 10, so it must not be
+        detected as a heading.  An over-corrected fix that reset the
+        bottom to the first word only (105) would see a 155px gap and
+        wrongly detect line 2.
+        """
+        words = [
+            _word("S", top=100.0, height=5.0, bottom=105.0, fontname="Helvetica-Bold"),
+            _word(
+                "T", top=101.0, height=149.0, bottom=250.0, fontname="Helvetica-Bold"
+            ),
+            _word("H", top=260.0, height=10.0, bottom=270.0, fontname="Helvetica-Bold"),
+        ]
+        words += [
+            _word(f"w{i}", top=400.0 + i, height=10.0, bottom=410.0 + i)
+            for i in range(8)
+        ]
+
+        headings = PDFProcessor._extract_headings(_FakePage(words))
+
+        assert headings == ["S T"]

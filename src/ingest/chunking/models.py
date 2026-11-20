@@ -24,5 +24,6 @@ class Chunk:
     file_path: str
     page_number: int
     chunk_index: int
+    file_hash: str = ""  # SHA-256 hash of source file for change detection
     dense_vector: list[float] | None = None
     sparse_vector: dict | None = None

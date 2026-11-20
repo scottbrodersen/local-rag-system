@@ -3,25 +3,16 @@
 from __future__ import annotations
 
 import os
-import re
 from collections import Counter
-from typing import ClassVar
 
 import pdfplumber
 from pdfplumber.page import Page
 
-from src.chunking.models import PageChunk
+from src.ingest.chunking.models import PageChunk
 
 
 class PDFProcessor:
     """Extract text and headings from PDF files."""
-
-    HEADING_PATTERNS: ClassVar[list[re.Pattern]] = [
-        re.compile(r"^\s*chapter\b", re.IGNORECASE),
-        re.compile(r"^\s*section\s+\d+", re.IGNORECASE),
-        re.compile(r"^\s*[IVXLC]+\.?\s+", re.IGNORECASE),
-        re.compile(r"^\s*\d+\.\d+\s+\w", re.IGNORECASE),
-    ]
 
     def __init__(self) -> None:
         pass
@@ -37,7 +28,12 @@ class PDFProcessor:
 
         Raises:
             FileNotFoundError: If the file does not exist.
-            ValueError: If the file is not a valid PDF or is encrypted.
+            PdfminerException: If the file is not a valid PDF or is
+                encrypted.  pdfplumber wraps the underlying pdfminer
+                exception — ``PDFSyntaxError`` for malformed files,
+                ``PDFPasswordIncorrect`` for encrypted ones — in
+                ``pdfplumber.utils.exceptions.PdfminerException``
+                (a distinct class; **not** a ``ValueError``).
         """
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"PDF not found: {file_path}")
@@ -132,7 +128,11 @@ class PDFProcessor:
                     line_groups.append(
                         (" ".join(current_parts), current_top, current_bottom)
                     )
+                # New line group: reset the bottom so it is not carried
+                # over from earlier groups (a stale max would inflate it
+                # and shrink the gap that detects real headings).
                 current_parts = []
+                current_bottom = y_bottom
 
             current_parts.append(text)
             current_top = y_top

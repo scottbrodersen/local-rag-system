@@ -1,5 +1,5 @@
 qdrant-client
 pydantic
-pydantic-settings
+pydantic-settings[yaml]
 pdfplumber
 openai
