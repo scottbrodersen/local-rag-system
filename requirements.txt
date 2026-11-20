@@ -1,0 +1,5 @@
+qdrant-client
+pydantic
+pydantic-settings
+pdfplumber
+openai

@@ -1,0 +1,28 @@
+# ============================================================
+# RAG Chunking Pipeline Configuration
+# ============================================================
+
+# Documents to process (absolute or relative paths)
+documents:
+  - ./data/document.pdf
+
+# Chunking settings
+chunking:
+  strategy: heading_aware    # heading_aware | sentence | fixed_size
+  chunk_size: 500            # target chunk size in characters
+  overlap: 50                # overlap between consecutive chunks in characters
+  max_chunk_size: 1000       # hard limit — chunk will be split if exceeded
+
+# Embedding settings
+embedding:
+  api_url: http://localhost:9931/v1    # llama.cpp embeddings endpoint
+  model: nomic-embed-text-v1.5         # model identifier
+  batch_size: 32                       # number of texts to embed in one API call
+  sparse: true                         # generate sparse vectors for keyword search
+
+# Qdrant vector store settings
+qdrant:
+  storage_path: ./qdrant_data              # directory for on-disk persistence
+  collection_name: rag_chunks              # name of the Qdrant collection
+  vector_size: 768                         # nomic-embed-text-v1.5 produces 768-dim vectors
+  distance: Cosine                         # Cosine | DotProduct | Euclidean
