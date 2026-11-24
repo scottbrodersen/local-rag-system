@@ -1,4 +1,4 @@
-"""Unit tests for src.chunking.pdf_processor."""
+"""Unit tests for rag_system.ingest.chunking.pdf_processor."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import tempfile
 
 import pytest
 
-from src.ingest.chunking.models import PageChunk
-from src.ingest.chunking.pdf_processor import PDFProcessor
+from rag_system.ingest.chunking.models import PageChunk
+from rag_system.ingest.chunking.pdf_processor import PDFProcessor
 
 # ------------------------------------------------------------------
 # Fixtures
@@ -240,7 +240,7 @@ class TestExtractHeadingsGrouping:
             for i in range(8)
         ]
 
-        headings = PDFProcessor._extract_headings(_FakePage(words))
+        headings = PDFProcessor()._extract_headings(_FakePage(words))
 
         # ``Small`` is correctly suppressed (negative gap vs the title),
         # but ``HeadingC`` has a real 85px gap above it.
@@ -270,6 +270,85 @@ class TestExtractHeadingsGrouping:
             for i in range(8)
         ]
 
-        headings = PDFProcessor._extract_headings(_FakePage(words))
+        headings = PDFProcessor()._extract_headings(_FakePage(words))
 
         assert headings == ["S T"]
+
+
+class TestHeadingSizeRatio:
+    """heading_size_ratio controls the size-based candidate threshold.
+
+    The fake pages expose no bold fontname (fontname "Helvetica"), so
+    the size rule is the only candidate path — mirroring real-world
+    PDFs whose font metadata is empty.
+    """
+
+    @staticmethod
+    def _page(heading_height: float, body_height: float = 10.0) -> _FakePage:
+        words = [
+            _word(
+                "Heading",
+                top=100.0,
+                height=heading_height,
+                bottom=100.0 + heading_height,
+            )
+        ]
+        # Enough body words to make body_height the modal height.
+        words += [
+            _word(
+                f"w{i}",
+                top=200.0 + i * 12,
+                height=body_height,
+                bottom=200.0 + i * 12 + body_height,
+            )
+            for i in range(8)
+        ]
+        return _FakePage(words)
+
+    def test_default_ratio_catches_modest_contrast(self):
+        """13pt headings on a 10pt body (1.3×) — the case the old
+        fixed +4pt threshold missed."""
+        headings = PDFProcessor()._extract_headings(self._page(13.0))
+        assert headings == ["Heading"]
+
+    def test_higher_ratio_suppresses_modest_contrast(self):
+        """At 1.5× the same 13pt line is no longer a candidate."""
+        headings = PDFProcessor(heading_size_ratio=1.5)._extract_headings(self._page(13.0))
+        assert headings == []
+
+    def test_word_exactly_at_ratio_qualifies(self):
+        """Float tolerance: 12.0 vs 10.0 × 1.2 must not fail on float error."""
+        headings = PDFProcessor()._extract_headings(self._page(12.0))
+        assert headings == ["Heading"]
+
+    def test_invalid_ratio_raises(self):
+        with pytest.raises(ValueError, match="heading_size_ratio"):
+            PDFProcessor(heading_size_ratio=1.0)
+        with pytest.raises(ValueError, match="heading_size_ratio"):
+            PDFProcessor(heading_size_ratio=0.5)
+
+    def test_purely_numeric_lines_are_not_headings(self):
+        """Running page numbers often match the heading font size;
+        a purely numeric line must never be detected as a heading."""
+        words = [
+            _word("42", top=100.0, height=13.0, bottom=113.0),
+            _word("Title", top=150.0, height=13.0, bottom=163.0),
+        ]
+        words += [
+            _word(f"w{i}", top=200.0 + i * 12, height=10.0, bottom=210.0 + i * 12)
+            for i in range(8)
+        ]
+        headings = PDFProcessor()._extract_headings(_FakePage(words))
+        assert headings == ["Title"]
+
+    def test_numbered_heading_with_period_is_kept(self):
+        """'4.' is not purely numeric — numbered headings stay."""
+        words = [
+            _word("4.", top=100.0, height=13.0, bottom=113.0),
+        ]
+        words += [
+            _word(f"w{i}", top=200.0 + i * 12, height=10.0, bottom=210.0 + i * 12)
+            for i in range(8)
+        ]
+        headings = PDFProcessor()._extract_headings(_FakePage(words))
+        assert headings == ["4."]

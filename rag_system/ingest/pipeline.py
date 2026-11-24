@@ -5,8 +5,9 @@ Orchestrates the full ingestion flow:
 
 Usage::
 
-    python -m src.pipeline                  # run with default config.yaml
-    python -m src.pipeline --config path.yaml  # use a custom config file
+    python -m rag_system.ingest.pipeline                  # run with default config.yaml
+    python -m rag_system.ingest.pipeline --config path.yaml  # use a custom config file
+    rag-ingest [--config ...] [--documents ...] [-v]       # installed console script
 """
 
 from __future__ import annotations
@@ -20,11 +21,11 @@ from pathlib import Path
 from pdfminer.pdfexceptions import PDFException
 from pdfplumber.utils.exceptions import PdfminerException
 
-from src.config import Config
-from src.ingest.chunking.pdf_processor import PDFProcessor
-from src.ingest.chunking.text_splitter import SplitterConfig, TextSplitter
-from src.ingest.embedding.embedder import Embedder
-from src.ingest.storage.qdrant_store import QdrantStore, SkippedChunk, UpsertResult
+from rag_system.config import Config
+from rag_system.ingest.chunking.pdf_processor import PDFProcessor
+from rag_system.ingest.chunking.text_splitter import SplitterConfig, TextSplitter
+from rag_system.ingest.embedding.embedder import Embedder
+from rag_system.ingest.storage.qdrant_store import QdrantStore, SkippedChunk, UpsertResult
 
 logger = logging.getLogger(__name__)
 
@@ -119,8 +120,8 @@ def run_pipeline(
     logger.info("Found %d PDF(s) to process", len(pdf_paths))
 
     # --- Initialise components ---
-    processor = PDFProcessor()
     chunking = config.chunking
+    processor = PDFProcessor(heading_size_ratio=chunking.heading_size_ratio)
     splitter = TextSplitter(
         SplitterConfig(
             strategy=chunking.strategy,
@@ -339,6 +340,21 @@ def main(argv: Sequence[str] | None = None) -> dict:
         config.documents = args.documents
 
     return run_pipeline(config, verbose=args.verbose)
+
+
+def cli(argv: Sequence[str] | None = None) -> int:
+    """Console-script entry point (``rag-ingest``).
+
+    Wraps :func:`main` so the installed entry point exits with a
+    proper integer status code.  ``main()`` returns the pipeline
+    summary dict, which ``sys.exit()`` would print to stderr and
+    treat as a failure (exit code 1) — the wrapper swallows the
+    summary and returns ``0`` once the pipeline completes (per-file
+    failures are reported in the summary, matching the
+    ``python -m rag_system.ingest.pipeline`` behaviour).
+    """
+    main(argv)
+    return 0
 
 
 if __name__ == "__main__":

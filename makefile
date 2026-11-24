@@ -1,7 +1,7 @@
-# RAG Pipeline — Make targets
+# RAG System — Make targets
 # Usage: make <target>
 
-.PHONY: all install ingest retrieve clean help
+.PHONY: all install ingest retrieve server llama test clean help
 
 PYTHON := python3
 
@@ -11,15 +11,18 @@ PYTHON := python3
 all: help
 
 help:
-	@echo "RAG Pipeline"
+	@echo "RAG System"
 	@echo ""
 	@echo "Targets:"
 	@echo "  install   Install dependencies from requirements.txt"
 	@echo "  ingest    Run the ingestion pipeline (process PDFs → Qdrant)"
-	@echo "  retrieve  Run the retrieval/agent module (stub — Phase 2)"
-	@echo "  llama     Start llama-server with embedding model"
+	@echo "  retrieve  Start the interactive Q&A console over ingested documents"
+	@echo "  server    Start the local LLM server (llama-server + models.ini)"
+	@echo "  test      Run the test suite (pytest)"
 	@echo "  clean     Remove generated files (qdrant_data, __pycache__)"
 	@echo "  help      Show this help message"
+	@echo ""
+	@echo "  'llama' is an alias for 'server'."
 
 # ------------------------------------------------------------------
 # Install dependencies
@@ -32,6 +35,20 @@ install:
 	. .venv/bin/activate && pip install --upgrade pip
 	. .venv/bin/activate && pip install -e .
 	@echo "Dependencies installed."
+
+# ------------------------------------------------------------------
+# Run tests
+# ------------------------------------------------------------------
+# Usage:
+#   make test                  # run the full suite
+#   make test ARGS="-k rerank" # pass extra pytest args
+#   make test ARGS="tests/test_retrieve"
+test:
+	@if [ ! -f ".venv/bin/python" ]; then \
+		echo "Virtual environment not found. Run 'make install' first."; \
+		exit 1; \
+	fi
+	. .venv/bin/activate && python -m pytest $(ARGS)
 
 # ------------------------------------------------------------------
 # Run ingestion pipeline
@@ -49,21 +66,35 @@ ingest:
 		echo "config.yaml not found. Please create one."; \
 		exit 1; \
 	fi
-	. .venv/bin/activate && python -m src.ingest.pipeline $(ARGS)
+	. .venv/bin/activate && python main.py ingest $(ARGS)
 
 # ------------------------------------------------------------------
-# Run retrieval/agent module
+# Run retrieval/agent console
 # ------------------------------------------------------------------
 # Usage:
-#   make retrieve ARGS="<query>"
+#   make retrieve                            # start the interactive console
+#   make retrieve ARGS="--config /path.yaml" # use a custom config file
 retrieve:
-	@echo "Retrieval/agent module not yet implemented (Phase 2)."
+	@if [ ! -f ".venv/bin/python" ]; then \
+		echo "Virtual environment not found. Run 'make install' first."; \
+		exit 1; \
+	fi
+	@if [ ! -f "config.yaml" ]; then \
+		echo "config.yaml not found. Please create one."; \
+		exit 1; \
+	fi
+	. .venv/bin/activate && python main.py retrieve $(ARGS)
 
 # ------------------------------------------------------------------
-# Start llama-server
+# Start local LLM server
 # ------------------------------------------------------------------
-llama:
+# Serves the chat + embedding models (models.ini) on port 9931 — the
+# OpenAI-compatible endpoint both workflows are configured to use.
+server:
 	llama-server --models-preset models.ini --port 9931
+
+# Backwards-compatible alias for the old target name.
+llama: server
 
 # ------------------------------------------------------------------
 # Cleanup

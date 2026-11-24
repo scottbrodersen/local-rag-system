@@ -12,11 +12,13 @@ chunking:
   chunk_size: 500            # target chunk size in characters
   overlap: 50                # overlap between consecutive chunks in characters
   max_chunk_size: 1000       # hard limit — chunk will be split if exceeded
+  heading_size_ratio: 1.2    # heading_aware only: word is a heading candidate if its font
+                             # height >= body height × this (raise to ~1.5 for low-contrast docs)
 
 # Embedding settings
 embedding:
-  api_url: http://localhost:9931/v1    # llama.cpp embeddings endpoint
-  model: embed-model                   # llama.cpp model alias (models.ini section name)
+  api_url: http://localhost:9931/v1    # OpenAI-compatible embeddings endpoint
+  model: embed-model                   # model name/alias the server serves the embedding model under
   batch_size: 32                       # number of texts to embed in one API call
   sparse: true                         # generate sparse vectors for keyword search
 
@@ -26,3 +28,26 @@ qdrant:
   collection_name: rag_chunks              # name of the Qdrant collection
   vector_size: 768                         # nomic-embed-text-v1.5 produces 768-dim vectors
   distance: Cosine                         # Cosine | DotProduct | Euclidean
+
+# Retrieval settings
+retrieve:
+  llm:
+    api_url: http://localhost:9931/v1        # OpenAI-compatible chat endpoint (same as embedding)
+    model: chat-model                          # chat completion model name/alias
+    max_tokens: 8192                         # max output tokens per response; the chat
+                                             # model is a reasoning model (models.ini),
+                                             # and thinking tokens count against this
+                                             # budget, so it must cover thinking + answer
+    temperature: 0.1                         # low temperature for factual answers
+  search:
+    top_k_dense: 10                        # candidates from the dense (semantic) leg
+    top_k_sparse: 10                       # candidates from the sparse (keyword) leg
+    final_k: 5                             # merged results kept after RRF ranking
+    rrf_k: 10                              # RRF smoothing constant (classic value is 60)
+    rerank: false                          # true = LLM re-ranks candidates before answering (extra LLM call)
+    min_confidence: 0.3                    # minimum chunk relevance (reranker)
+  context:
+    max_context_tokens: 65536              # the chat model's context window (tokens)
+    max_history_turns: 20                  # hard cap on turns kept in memory
+    compaction_threshold: 0.8              # compact older turns at 80% of ctx window
+    compaction_keep_recent: 5              # always keep the last 5 turns verbatim

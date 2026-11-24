@@ -8,10 +8,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from src.ingest.chunking.models import Chunk
-from src.ingest.chunking.text_splitter import TextSplitter
-from src.ingest.storage.qdrant_store import QdrantStore
-from src.ingest.storage.sparse_ids import INDEX_SPACE, token_to_index
+from rag_system.ingest.chunking.models import Chunk
+from rag_system.ingest.chunking.text_splitter import TextSplitter
+from rag_system.ingest.storage.qdrant_store import QdrantStore
+from rag_system.ingest.storage.sparse_ids import INDEX_SPACE, token_to_index
 
 # ---------------------------------------------------------------------------
 # Fixtures

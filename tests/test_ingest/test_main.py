@@ -1,4 +1,4 @@
-"""Tests for src.ingest.pipeline — pipeline orchestration."""
+"""Tests for rag_system.ingest.pipeline — pipeline orchestration."""
 
 from __future__ import annotations
 
@@ -7,13 +7,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.ingest.pipeline import (
+from rag_system.config import Config
+from rag_system.ingest.pipeline import (
     _collect_pdf_paths,
     _print_summary,
     _resolve_document_paths,
     parse_args,
+    run_pipeline,
 )
-from src.ingest.storage.qdrant_store import SkippedChunk, UpsertResult
+from rag_system.ingest.storage.qdrant_store import SkippedChunk, UpsertResult
 
 # ------------------------------------------------------------------
 # _collect_pdf_paths tests
@@ -111,7 +113,7 @@ class TestResolveDocumentPaths:
 
     def test_cli_overrides_config(self):
         """CLI documents should override config."""
-        from src.config import Config
+        from rag_system.config import Config
 
         config = Config(documents=["/config/path.pdf"])
         result = _resolve_document_paths(["/cli/path.pdf"], config)
@@ -119,7 +121,7 @@ class TestResolveDocumentPaths:
 
     def test_uses_config_when_no_cli(self):
         """Should use config when no CLI documents provided."""
-        from src.config import Config
+        from rag_system.config import Config
 
         config = Config(documents=["/config/path1.pdf", "/config/path2.pdf"])
         result = _resolve_document_paths([], config)
@@ -127,7 +129,7 @@ class TestResolveDocumentPaths:
 
     def test_empty_both_returns_empty(self):
         """Empty config and no CLI should return empty list."""
-        from src.config import Config
+        from rag_system.config import Config
 
         config = Config(documents=[])
         result = _resolve_document_paths([], config)
@@ -255,7 +257,7 @@ class TestRunPipeline:
 
     def _make_config(self, **overrides):
         """Create a Config with sensible defaults."""
-        from src.config import Config
+        from rag_system.config import Config
 
         defaults = {
             "documents": [],
@@ -272,7 +274,7 @@ class TestRunPipeline:
 
     def _make_page(self, path, text="test", headings=None, page_number=1):
         """Create a PageChunk mock."""
-        from src.ingest.chunking.models import PageChunk
+        from rag_system.ingest.chunking.models import PageChunk
 
         return PageChunk(
             file_path=path,
@@ -285,7 +287,7 @@ class TestRunPipeline:
         self, path, text="chunk text", chunk_index=0, dense=None, sparse=None
     ):
         """Create a Chunk with vectors."""
-        from src.ingest.chunking.models import Chunk
+        from rag_system.ingest.chunking.models import Chunk
 
         if dense is None:
             dense = [0.1] * 768
@@ -326,7 +328,7 @@ class TestRunPipeline:
             - embed_side_effect: callable for embed_texts side_effect
             - upsert_count: int for QdrantStore.upsert_chunks result.upserted
         """
-        import src.ingest.pipeline as main_module
+        import rag_system.ingest.pipeline as main_module
 
         extract_return = mocks.get("extract_return")
         extract_side_effect = mocks.get("extract_side_effect")
@@ -550,10 +552,10 @@ class TestRunPipeline:
             return UpsertResult(upserted=len(chunks), skipped=[], total=len(chunks))
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
         ):
             # Processor
             proc_mock = MagicMock()
@@ -576,7 +578,7 @@ class TestRunPipeline:
             store_mock.upsert_chunks.side_effect = upsert_side_effect
             mock_store_cls.return_value = store_mock
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             # Pipeline should continue despite the third file's upsert failure
             summary = run_pipeline(config)
@@ -605,10 +607,10 @@ class TestRunPipeline:
         chunks = [self._make_chunk("/test/doc.pdf")]
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
         ):
             proc_mock = MagicMock()
             proc_mock.extract_text.return_value = pages
@@ -630,7 +632,7 @@ class TestRunPipeline:
             mock_store_cls.return_value = store_mock
 
             # Import and call run_pipeline directly to use the mocks above
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             summary = run_pipeline(config)
 
@@ -644,7 +646,7 @@ class TestRunPipeline:
 
     def test_chunking_config_flows_into_splitter(self):
         """Non-default config.chunking values must reach TextSplitter."""
-        from src.ingest.chunking.text_splitter import SplitterConfig
+        from rag_system.ingest.chunking.text_splitter import SplitterConfig
 
         config = self._make_config(
             documents=["/test/doc.pdf"],
@@ -659,10 +661,10 @@ class TestRunPipeline:
         chunks = [self._make_chunk("/test/doc.pdf")]
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
         ):
             proc_mock = MagicMock()
             proc_mock.extract_text.return_value = pages
@@ -683,7 +685,7 @@ class TestRunPipeline:
             )
             mock_store_cls.return_value = store_mock
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             run_pipeline(config)
 
@@ -737,9 +739,9 @@ class TestRunPipeline:
                 return result
 
             with (
-                patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-                patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-                patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+                patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+                patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+                patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
             ):
                 proc_mock = MagicMock()
                 proc_mock.extract_text.return_value = [page]
@@ -756,7 +758,7 @@ class TestRunPipeline:
                 )
                 mock_store_cls.return_value = store_mock
 
-                from src.ingest.pipeline import run_pipeline
+                from rag_system.ingest.pipeline import run_pipeline
 
                 run_pipeline(config)
 
@@ -781,7 +783,7 @@ class TestRunPipeline:
         """An unknown chunking strategy must fail fast at config load."""
         from pydantic import ValidationError
 
-        from src.config import Config
+        from rag_system.config import Config
 
         bad_yaml = tmp_path / "bad.yaml"
         bad_yaml.write_text(
@@ -800,7 +802,7 @@ class TestRunPipeline:
 
     def test_pipeline_passes_sparse_flag_to_store_and_upsert(self):
         """config.embedding.sparse must reach QdrantStore and upsert_chunks."""
-        from src.ingest.storage.qdrant_store import UpsertResult
+        from rag_system.ingest.storage.qdrant_store import UpsertResult
 
         def run_with_sparse(sparse: bool):
             config = self._make_config(
@@ -811,10 +813,10 @@ class TestRunPipeline:
             chunks = [self._make_chunk("/test/doc.pdf")]
 
             with (
-                patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-                patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-                patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-                patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+                patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+                patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+                patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+                patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
             ):
                 proc_mock = MagicMock()
                 proc_mock.extract_text.return_value = pages
@@ -835,7 +837,7 @@ class TestRunPipeline:
                 )
                 mock_store_cls.return_value = store_mock
 
-                from src.ingest.pipeline import run_pipeline
+                from rag_system.ingest.pipeline import run_pipeline
 
                 run_pipeline(config)
 
@@ -873,11 +875,11 @@ class TestRunPipeline:
         )
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
-            patch("src.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
-            patch("src.ingest.embedding.embedder.time.sleep"),  # no real backoff
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
+            patch("rag_system.ingest.embedding.embedder.time.sleep"),  # no real backoff
         ):
             proc_mock = MagicMock()
             proc_mock.extract_text.return_value = [self._make_page("/test/doc_a.pdf")]
@@ -901,7 +903,7 @@ class TestRunPipeline:
             )
             mock_openai_cls.return_value = mock_client
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             summary = run_pipeline(config)  # must not raise AttributeError
 
@@ -935,7 +937,7 @@ class TestRunPipeline:
         from pdfminer.pdfexceptions import PDFException
         from pdfplumber.utils.exceptions import PdfminerException
 
-        from src.ingest.chunking.pdf_processor import PDFProcessor
+        from rag_system.ingest.chunking.pdf_processor import PDFProcessor
 
         # Garbage file: pdfplumber.open() raises PdfminerException on this.
         bad_pdf = tmp_path / "bad.pdf"
@@ -984,9 +986,9 @@ class TestRunPipeline:
         config = self._make_config(documents=[str(bad_pdf), str(good_pdf)])
 
         with (
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.Embedder") as mock_emb_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
         ):
             split_mock = MagicMock()
             split_mock.split.return_value = [self._make_chunk(str(good_pdf))]
@@ -1004,7 +1006,7 @@ class TestRunPipeline:
             )
             mock_store_cls.return_value = store_mock
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             summary = run_pipeline(config)  # must not raise PdfminerException
 
@@ -1028,7 +1030,7 @@ class TestRunPipeline:
         ``None`` and is skipped by the store with a warning, while its
         neighbours keep their own vectors.
         """
-        from src.ingest.chunking.models import Chunk
+        from rag_system.ingest.chunking.models import Chunk
 
         config = self._make_config(documents=["/test/doc.pdf"])
 
@@ -1075,10 +1077,10 @@ class TestRunPipeline:
         captured: dict[str, list] = {}
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
-            patch("src.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
         ):
             proc_mock = MagicMock()
             proc_mock.extract_text.return_value = [self._make_page("/test/doc.pdf")]
@@ -1110,7 +1112,7 @@ class TestRunPipeline:
             store_mock.upsert_chunks.side_effect = upsert_side_effect
             mock_store_cls.return_value = store_mock
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             summary = run_pipeline(config)
 
@@ -1149,7 +1151,7 @@ class TestRunPipeline:
         chunk is dropped by the store (hybrid mode requires sparse);
         its neighbours are stored with their own vectors.
         """
-        from src.ingest.chunking.models import Chunk
+        from rag_system.ingest.chunking.models import Chunk
 
         config = self._make_config(documents=["/test/doc.pdf"])
 
@@ -1197,10 +1199,10 @@ class TestRunPipeline:
         captured: dict[str, list] = {}
 
         with (
-            patch("src.ingest.pipeline.PDFProcessor") as mock_proc_cls,
-            patch("src.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("src.ingest.pipeline.QdrantStore") as mock_store_cls,
-            patch("src.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.embedding.embedder.OpenAI") as mock_openai_cls,
         ):
             proc_mock = MagicMock()
             proc_mock.extract_text.return_value = [self._make_page("/test/doc.pdf")]
@@ -1235,7 +1237,7 @@ class TestRunPipeline:
             store_mock.upsert_chunks.side_effect = upsert_side_effect
             mock_store_cls.return_value = store_mock
 
-            from src.ingest.pipeline import run_pipeline
+            from rag_system.ingest.pipeline import run_pipeline
 
             summary = run_pipeline(config)
 
@@ -1269,7 +1271,7 @@ class TestMain:
 
     def test_main_returns_summary(self):
         """main() should return the pipeline summary dict."""
-        with patch("src.ingest.pipeline.Config") as mock_config_cls:
+        with patch("rag_system.ingest.pipeline.Config") as mock_config_cls:
             mock_cfg = MagicMock()
             mock_cfg.documents = ["/test/doc.pdf"]
             mock_cfg.embedding = MagicMock()
@@ -1284,7 +1286,7 @@ class TestMain:
             mock_cfg.qdrant.distance = "Cosine"
             mock_config_cls.from_file.return_value = mock_cfg
 
-            with patch("src.ingest.pipeline.run_pipeline") as mock_run:
+            with patch("rag_system.ingest.pipeline.run_pipeline") as mock_run:
                 mock_run.return_value = {
                     "documents_processed": 1,
                     "total_pages": 1,
@@ -1299,7 +1301,7 @@ class TestMain:
 
     def test_main_with_verbose(self):
         """Verbose flag should be passed through."""
-        with patch("src.ingest.pipeline.Config") as mock_config_cls:
+        with patch("rag_system.ingest.pipeline.Config") as mock_config_cls:
             mock_cfg = MagicMock()
             mock_cfg.documents = ["/test/doc.pdf"]
             mock_cfg.embedding = MagicMock()
@@ -1314,7 +1316,7 @@ class TestMain:
             mock_cfg.qdrant.distance = "Cosine"
             mock_config_cls.from_file.return_value = mock_cfg
 
-            with patch("src.ingest.pipeline.run_pipeline") as mock_run:
+            with patch("rag_system.ingest.pipeline.run_pipeline") as mock_run:
                 mock_run.return_value = {
                     "documents_processed": 0,
                     "total_pages": 0,
@@ -1329,7 +1331,7 @@ class TestMain:
 
     def test_main_uses_default_config(self):
         """Default config loading should use Config() without file."""
-        with patch("src.ingest.pipeline.Config") as mock_config_cls:
+        with patch("rag_system.ingest.pipeline.Config") as mock_config_cls:
             mock_cfg = MagicMock()
             mock_cfg.documents = []
             mock_cfg.embedding = MagicMock()
@@ -1344,7 +1346,7 @@ class TestMain:
             mock_cfg.qdrant.distance = "Cosine"
             mock_config_cls.return_value = mock_cfg
 
-            with patch("src.ingest.pipeline.run_pipeline") as mock_run:
+            with patch("rag_system.ingest.pipeline.run_pipeline") as mock_run:
                 mock_run.return_value = {
                     "documents_processed": 0,
                     "total_pages": 0,
@@ -1358,7 +1360,7 @@ class TestMain:
 
     def test_main_cli_documents_override(self):
         """CLI --documents should override config.documents."""
-        with patch("src.ingest.pipeline.Config") as mock_config_cls:
+        with patch("rag_system.ingest.pipeline.Config") as mock_config_cls:
             mock_cfg = MagicMock()
             mock_cfg.documents = ["/original/path.pdf"]
             mock_cfg.embedding = MagicMock()
@@ -1373,7 +1375,7 @@ class TestMain:
             mock_cfg.qdrant.distance = "Cosine"
             mock_config_cls.return_value = mock_cfg
 
-            with patch("src.ingest.pipeline.run_pipeline") as mock_run:
+            with patch("rag_system.ingest.pipeline.run_pipeline") as mock_run:
                 mock_run.return_value = {
                     "documents_processed": 0,
                     "total_pages": 0,
@@ -1387,12 +1389,81 @@ class TestMain:
 
 
 # ------------------------------------------------------------------
+# Pipeline component wiring
+# ------------------------------------------------------------------
+
+
+class TestPipelineWiring:
+    """run_pipeline() passes config values to the components it builds."""
+
+    def test_heading_size_ratio_reaches_pdf_processor(self):
+        config = Config.model_validate(
+            {"documents": ["/test/doc.pdf"], "chunking": {"heading_size_ratio": 1.5}}
+        )
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_embed_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            mock_proc_cls.return_value.extract_text.return_value = []
+            mock_split_cls.return_value.split.return_value = []
+            run_pipeline(config)
+
+        mock_proc_cls.assert_called_once_with(heading_size_ratio=1.5)
+
+
+# ------------------------------------------------------------------
+# cli() console-script entry point
+# ------------------------------------------------------------------
+
+
+class TestCli:
+    """Tests for cli() — the installed ``rag-ingest`` entry point.
+
+    Regression: the entry point template does ``sys.exit(cli())``, so
+    ``cli()`` must return an int — never the summary dict that
+    ``main()`` returns (a dict makes ``sys.exit`` print it to stderr
+    and exit with code 1).
+    """
+
+    def test_cli_returns_zero(self):
+        """cli() must return 0, not the summary dict."""
+        with patch("rag_system.ingest.pipeline.main") as mock_main:
+            mock_main.return_value = {"documents_processed": 1, "errors": []}
+            rc = _cli()
+        assert rc == 0
+        mock_main.assert_called_once_with(None)
+
+    def test_cli_returns_zero_even_with_errors_in_summary(self):
+        """Per-file failures live in the summary, not in the exit code."""
+        with patch("rag_system.ingest.pipeline.main") as mock_main:
+            mock_main.return_value = {
+                "documents_processed": 0,
+                "errors": [{"file": "x.pdf", "error": "boom"}],
+            }
+            assert _cli() == 0
+
+    def test_cli_forwards_argv(self):
+        with patch("rag_system.ingest.pipeline.main") as mock_main:
+            _cli(["--documents", "a.pdf", "-v"])
+        mock_main.assert_called_once_with(["--documents", "a.pdf", "-v"])
+
+
+# ------------------------------------------------------------------
 # Utility
 # ------------------------------------------------------------------
 
 
 def _main_cli(*args, **kwargs):
     """Import and call main() for testing."""
-    from src.ingest.pipeline import main as _main
+    from rag_system.ingest.pipeline import main as _main
 
     return _main(*args, **kwargs)
+
+
+def _cli(*args, **kwargs):
+    """Import and call cli() for testing."""
+    from rag_system.ingest.pipeline import cli as _cli_fn
+
+    return _cli_fn(*args, **kwargs)

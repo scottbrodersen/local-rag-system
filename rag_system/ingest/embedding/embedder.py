@@ -1,15 +1,13 @@
-"""Embedding generation via llama.cpp's OpenAI-compatible API."""
+"""Embedding generation via an OpenAI-compatible API."""
 
 from __future__ import annotations
 
-import configparser
 import logging
 import re
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 from typing import ClassVar
 
 from openai import APIError, OpenAI, RateLimitError
@@ -50,17 +48,18 @@ class EmbeddingResult:
 class Embedder:
     """Generate dense and sparse embeddings for text batches.
 
-    Connects to llama.cpp's `llama-server` via the OpenAI-compatible
-    API endpoint.  Dense vectors come from the model; sparse vectors
+    Connects to a local LLM server via its OpenAI-compatible API
+    endpoint.  Dense vectors come from the model; sparse vectors
     are generated client-side using term-frequency scoring.
 
     Parameters
     ----------
     api_url :
-        llama.cpp server URL, e.g. ``http://localhost:9931/v1``.
+        OpenAI-compatible endpoint of the embedding server,
+        e.g. ``http://localhost:9931/v1``.
     model :
-        Model identifier — the alias the llama.cpp server serves the
-        model under (e.g. ``embed-model`` in multi-model mode).
+        Model identifier — the name/alias the server serves the
+        embedding model under (e.g. ``embed-model``).
     batch_size :
         Number of texts to embed in a single API call.
     max_retries :
@@ -79,19 +78,16 @@ class Embedder:
     def __init__(
         self,
         api_url: str = "http://localhost:9931/v1",
-        model: str | None = None,
+        model: str = "embed-model",
         batch_size: int = 32,
         max_retries: int = 3,
         backoff_factor: float = 1.0,
         rate_limit_delay: float = 0.0,
         max_tokens_per_minute: int | None = None,
     ) -> None:
-        # Auto-detect model from models.ini if not explicitly provided
-        if model is None:
-            model = _detect_model()
         self.client = OpenAI(
             # todo: get api-key from config
-            api_key="not-needed",  # llama.cpp doesn't require a key
+            api_key="not-needed",  # local servers typically don't require a real key
             base_url=api_url,
             max_retries=0,  # we handle retries ourselves
         )
@@ -274,7 +270,7 @@ class Embedder:
         )
 
     # ------------------------------------------------------------------
-    # Dense embedding (via llama.cpp)
+    # Dense embedding
     # ------------------------------------------------------------------
 
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
@@ -373,53 +369,16 @@ class Embedder:
         return results
 
     @staticmethod
+    def tokenize(text: str) -> list[str]:
+        """Extract lowercase alphanumeric tokens from text (public).
+
+        Same tokenization the sparse encoder uses, exposed for the
+        retrieval side so query-side token matching stays consistent
+        with the stored sparse indices.
+        """
+        return Embedder._tokenize(text)
+
+    @staticmethod
     def _tokenize(text: str) -> list[str]:
         """Extract lowercase alphanumeric tokens from text."""
         return Embedder._TOKEN_RE.findall(text.lower())
-
-
-# ---------------------------------------------------------------------------
-# Model discovery from models.ini
-# ---------------------------------------------------------------------------
-
-_DEFAULT_EMBED_MODEL = "embed-model"
-
-
-def _detect_model() -> str:
-    """Auto-detect the embedding model alias from *models.ini*.
-
-    In llama.cpp's multi-model mode each ``models.ini`` section is served
-    by the OpenAI-compatible API **under its section name**, so requests
-    must use the section alias (e.g. ``embed-model``) rather than the
-    GGUF file name.
-
-    Looks for a ``models.ini`` file in the project root (one or more
-    directories up from this file) and returns the name of the section
-    marked ``embedding = true`` — llama.cpp's marker for an embedding
-    model — so detection stays correct even if the section is renamed.
-
-    Returns
-    -------
-    str
-        The detected model alias, or ``_DEFAULT_EMBED_MODEL`` on failure.
-    """
-    here = Path(__file__).resolve().parent
-    for parent in (here, *here.parents):
-        ini = parent / "models.ini"
-        if not ini.is_file():
-            continue
-        try:
-            cp = configparser.ConfigParser()
-            cp.read(ini)
-            for section in cp.sections():
-                if cp.getboolean(section, "embedding", fallback=False):
-                    logger.debug("Detected embed model alias from %s: %s", ini, section)
-                    return section
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Failed to parse models.ini (%s), using default", exc)
-            return _DEFAULT_EMBED_MODEL
-        logger.debug("No embedding model in %s, using default", ini)
-        return _DEFAULT_EMBED_MODEL
-
-    logger.debug("models.ini not found, using default")
-    return _DEFAULT_EMBED_MODEL

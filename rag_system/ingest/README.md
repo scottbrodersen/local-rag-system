@@ -31,23 +31,23 @@ The ingest module transforms unstructured PDF documents into searchable vector e
 |-------|--------|-------------|
 | 1 | `PDFProcessor` | Extracts text and headings from PDF files using `pdfplumber` |
 | 2 | `TextSplitter` | Splits extracted text into semantically coherent chunks using configurable strategies |
-| 3 | `Embedder` | Generates dense (semantic) and sparse (keyword) embeddings via llama.cpp |
+| 3 | `Embedder` | Generates dense (semantic) and sparse (keyword) embeddings via an OpenAI-compatible API |
 | 4 | `QdrantStore` | Persists chunks as hybrid-search vectors in an in-process Qdrant instance |
 
 ## Quick Start
 
 ```bash
 # Run with default config.yaml
-python -m src.ingest.pipeline
+python -m rag_system.ingest.pipeline
 
 # Use a custom config file
-python -m src.ingest.pipeline --config /path/to/config.yaml
+python -m rag_system.ingest.pipeline --config /path/to/config.yaml
 
 # Override document paths from CLI
-python -m src.ingest.pipeline --documents ./data/*.pdf -v
+python -m rag_system.ingest.pipeline --documents ./data/*.pdf -v
 
-# Use main entry point
-python -m src.main
+# Use the top-level CLI
+python main.py ingest
 ```
 
 ## Workflow
@@ -72,7 +72,7 @@ flowchart LR
     end
 
     subgraph Embedding [Vector Generation]
-        EMB[Embedder<br/>llama.cpp /v1 API]
+        EMB[Embedder<br/>OpenAI-compatible /v1 API]
         DENSE[Dense Vector<br/>semantic]
         SPARSE[Sparse Vector<br/>keyword / BM25]
     end
@@ -103,7 +103,7 @@ flowchart LR
 
 3. **Text Splitting** — The selected strategy splits page text into chunks. Headings are preserved within chunks to maintain context. Consecutive chunks overlap by the configured amount for continuity.
 
-4. **Embedding** — Chunks are sent in batches to llama.cpp's OpenAI-compatible `/v1/embeddings` endpoint. Both dense vectors (from the model) and sparse vectors (client-side TF-IDF-style scoring) are generated.
+4. **Embedding** — Chunks are sent in batches to the embedding server's OpenAI-compatible `/v1/embeddings` endpoint. Both dense vectors (from the model) and sparse vectors (client-side TF-IDF-style scoring) are generated.
 
 5. **Storage** — Old chunks for each file are deleted first (enabling re-ingestion of updated documents), then new chunks with both vector types are upserted into Qdrant with typed payload indexes for efficient filtering.
 
@@ -153,8 +153,8 @@ chunking:
 
 # Embedding settings
 embedding:
-  api_url: http://localhost:9931/v1   # llama.cpp llama-server endpoint
-  model: embed-model                  # llama.cpp model alias (models.ini section name; auto-detected if missing)
+  api_url: http://localhost:9931/v1   # OpenAI-compatible endpoint of the embedding server
+  model: embed-model                  # Model name/alias the server serves the embedding model under
   batch_size: 32                        # Texts per API call
   sparse: true                          # Generate sparse (keyword) vectors
   rate_limit_delay: 0.0                 # Seconds between batches
@@ -194,8 +194,8 @@ Paths are resolved to absolute and sorted alphabetically for deterministic proce
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `api_url` | `http://localhost:9931/v1` | llama.cpp server URL |
-| `model` | `embed-model` | Model alias the llama.cpp server serves it under (auto-detected from `models.ini`) |
+| `api_url` | `http://localhost:9931/v1` | OpenAI-compatible URL of the embedding server |
+| `model` | `embed-model` | Model name/alias the server serves the embedding model under |
 | `batch_size` | `32` | How many texts to embed in one API call |
 | `sparse` | `true` | Whether to generate sparse keyword vectors |
 | `rate_limit_delay` | `0.0` | Fixed seconds to wait between batches |
@@ -306,14 +306,14 @@ Larger chunks → fewer chunks, better context, but potentially noisier search r
 ## Project Structure
 
 ```
-src/ingest/
+rag_system/ingest/
 ├── pipeline.py           # Entry point — orchestrates the full pipeline
 ├── chunking/
 │   ├── models.py         # Data models (PageChunk, Chunk)
 │   ├── pdf_processor.py  # PDF text extraction & heading detection
 │   └── text_splitter.py  # Splitting strategies & core splitter
 ├── embedding/
-│   └── embedder.py       # Dense + sparse embedding via llama.cpp
+│   └── embedder.py       # Dense + sparse embedding via an OpenAI-compatible API
 └── storage/
     └── qdrant_store.py   # Qdrant collection management & upsert
 ```
@@ -322,7 +322,7 @@ src/ingest/
 
 The pipeline emits structured logs:
 - **INFO**: File processing progress, chunk counts, upsert results
-- **DEBUG**: Token rate-limit tracking, model detection, strategy details
+- **DEBUG**: Token rate-limit tracking, strategy details
 - **WARNING**: Empty chunks, skipped chunks (missing vectors)
 - **ERROR**: Extraction failures, embedding errors, upsert exceptions
 

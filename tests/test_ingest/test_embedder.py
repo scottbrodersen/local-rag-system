@@ -1,4 +1,4 @@
-"""Unit tests for src.ingest.embedding.embedder."""
+"""Unit tests for rag_system.ingest.embedding.embedder."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.ingest.embedding.embedder import Embedder
+from rag_system.ingest.embedding.embedder import Embedder
 
 # ------------------------------------------------------------------
 # Helpers
@@ -436,7 +436,7 @@ class TestEmptyTextAlignment:
         )
         embedder.client.embeddings.create = MagicMock(return_value=mock_response)
 
-        with caplog.at_level("WARNING", logger="src.ingest.embedding.embedder"):
+        with caplog.at_level("WARNING", logger="rag_system.ingest.embedding.embedder"):
             result = embedder.embed_texts(["hello world", "", "!!!"])
 
         # All three slots are returned, positionally aligned — no exception
@@ -472,7 +472,7 @@ class TestEmptyTextAlignment:
         )
         embedder.client.embeddings.create = MagicMock(return_value=mock_response)
 
-        with caplog.at_level("WARNING", logger="src.ingest.embedding.embedder"):
+        with caplog.at_level("WARNING", logger="rag_system.ingest.embedding.embedder"):
             result = embedder.embed_texts(["12345", "!!! ???", "0123456789"])
 
         assert result.dense_vectors == [[0.1], [0.2], [0.3]]
@@ -749,82 +749,3 @@ class TestRateLimiter:
         total_tokens = sum(t for _, t in embedder._tokens_emitted)
         assert total_tokens == 4000  # 16000 chars ÷ 4, per batch
 
-
-# ------------------------------------------------------------------
-# Model detection tests
-# ------------------------------------------------------------------
-
-
-class TestDetectModel:
-    """Tests for _detect_model() auto-discovery from models.ini."""
-
-    @staticmethod
-    def _patch_ini(tmp_path, monkeypatch, text: str):
-        """Point the embedder module's __file__ at tmp_path so
-        _detect_model() finds tmp_path/models.ini."""
-        import src.ingest.embedding.embedder as mod
-
-        ini = tmp_path / "models.ini"
-        ini.write_text(text)
-        monkeypatch.setattr(mod, "__file__", str(ini))
-        return mod
-
-    def test_detects_alias_of_embedding_section(self, tmp_path, monkeypatch):
-        """Returns the section name of the model marked embedding = true."""
-        mod = self._patch_ini(
-            tmp_path,
-            monkeypatch,
-            "[*]\n"
-            "ctx-size = 65536\n"
-            "\n"
-            "[chat-model]\n"
-            "model = /models/Qwen.gguf\n"
-            "\n"
-            "[embed-model]\n"
-            "model = /models/nomic-embed-text-v1.5.f16/nomic-embed-text-v1.5.f16.gguf\n"
-            "embedding = true\n",
-        )
-        assert mod._detect_model() == "embed-model"
-
-    def test_alias_follows_renamed_section(self, tmp_path, monkeypatch):
-        """Detection is semantic: a renamed section still yields its alias."""
-        mod = self._patch_ini(
-            tmp_path,
-            monkeypatch,
-            "[nomic]\n"
-            "model = /models/nomic-embed-text-v1.5.f16.gguf\n"
-            "embedding = true\n",
-        )
-        assert mod._detect_model() == "nomic"
-
-    def test_default_when_no_embedding_marker(self, tmp_path, monkeypatch):
-        """A chat-only models.ini has no embedding model → default."""
-        mod = self._patch_ini(
-            tmp_path,
-            monkeypatch,
-            "[chat-model]\nmodel = /models/Qwen.gguf\n",
-        )
-        assert mod._detect_model() == mod._DEFAULT_EMBED_MODEL
-
-    def test_default_on_corrupt_ini(self, tmp_path, monkeypatch):
-        """Malformed INI is handled gracefully → default."""
-        mod = self._patch_ini(tmp_path, monkeypatch, "not an ini {{{")
-        assert mod._detect_model() == mod._DEFAULT_EMBED_MODEL
-
-    def test_default_when_no_ini(self, tmp_path, monkeypatch):
-        """An INI with no sections at all → default."""
-        mod = self._patch_ini(tmp_path, monkeypatch, "")
-        assert mod._detect_model() == mod._DEFAULT_EMBED_MODEL
-
-    def test_detects_alias_from_project_models_ini(self):
-        """The project's own models.ini must resolve to the embed alias."""
-        from src.ingest.embedding.embedder import _detect_model
-
-        assert _detect_model() == "embed-model"
-
-    def test_explicit_model_overrides_detection(self):
-        """Explicit model= parameter should bypass auto-detection."""
-        from src.ingest.embedding.embedder import Embedder
-
-        embedder = Embedder(model="custom-model-xyz")
-        assert embedder.model == "custom-model-xyz"

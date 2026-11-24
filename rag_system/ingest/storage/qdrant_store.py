@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -18,13 +19,14 @@ from qdrant_client.models import (
     PayloadSchemaType,
     SparseVector,
     PointStruct,
+    QueryResponse,
     VectorParams,
     SparseVectorParams,
     SparseIndexParams,
 )
 
-from src.ingest.chunking.models import Chunk
-from src.ingest.storage.sparse_ids import token_to_index
+from rag_system.ingest.chunking.models import Chunk
+from rag_system.ingest.storage.sparse_ids import token_to_index
 
 logger = logging.getLogger(__name__)
 
@@ -324,11 +326,66 @@ class QdrantStore:
             "distance": distance,
         }
 
+    def query_dense(
+        self, vector: Sequence[float], limit: int = 10
+    ) -> QueryResponse:
+        """Run a dense vector search over the collection.
+
+        Args:
+            vector: Query vector (must match the stored vector size).
+            limit: Maximum number of scored points to return.
+
+        Returns:
+            Qdrant query response; ``.points`` holds the scored hits.
+
+        Raises:
+            ValueError: When the collection does not exist or a query
+                parameter is invalid.
+            RuntimeError: When the local client is closed or its storage
+                cannot be loaded. Callers decide how to degrade.
+        """
+        return self._client.query_points(
+            self._collection_name,
+            query=list(vector),
+            using="dense",
+            limit=limit,
+        )
+
+    def query_sparse(
+        self, vector: SparseVector, limit: int = 10
+    ) -> QueryResponse:
+        """Run a sparse (keyword) vector search over the collection.
+
+        Args:
+            vector: Sparse query vector using the same token→index mapping
+                as the stored sparse vectors (see ``sparse_ids``).
+            limit: Maximum number of scored points to return.
+
+        Returns:
+            Qdrant query response; ``.points`` holds the scored hits.
+
+        Raises:
+            ValueError: When the sparse vector space is unavailable or a
+                query parameter is invalid.
+            RuntimeError: When the local client is closed or its storage
+                cannot be loaded. Callers decide how to degrade.
+        """
+        return self._client.query_points(
+            self._collection_name,
+            query=vector,
+            using="sparse",
+            limit=limit,
+        )
+
     def count(self) -> int | None:
         """Return the number of points in the collection, or ``None`` if not created."""
         if not self._client.collection_exists(self._collection_name):
             return None
         return self._client.count(self._collection_name).count
+
+    def close(self) -> None:
+        """Close the underlying client and release local resources."""
+        self._client.close()
 
     # ------------------------------------------------------------------
     # Chunk deletion by file path

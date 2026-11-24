@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from src.ingest.chunking.models import Chunk, PageChunk
-from src.ingest.chunking.pdf_processor import PDFProcessor
-from src.ingest.chunking.text_splitter import (
+from rag_system.ingest.chunking.models import Chunk, PageChunk
+from rag_system.ingest.chunking.pdf_processor import PDFProcessor
+from rag_system.ingest.chunking.text_splitter import (
     Chunk,
     FixedSizeStrategy,
     HeadingAwareStrategy,

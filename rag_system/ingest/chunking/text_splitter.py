@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from typing import ClassVar
 
-from src.ingest.chunking.models import Chunk, PageChunk
+from rag_system.ingest.chunking.models import Chunk, PageChunk
 
 # ---------------------------------------------------------------------------
 # Helpers

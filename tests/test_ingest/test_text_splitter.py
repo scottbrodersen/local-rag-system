@@ -1,11 +1,11 @@
-"""Unit tests for src.chunking.text_splitter."""
+"""Unit tests for rag_system.ingest.chunking.text_splitter."""
 
 from __future__ import annotations
 
 import pytest
 
-from src.ingest.chunking.models import Chunk, PageChunk
-from src.ingest.chunking.text_splitter import (
+from rag_system.ingest.chunking.models import Chunk, PageChunk
+from rag_system.ingest.chunking.text_splitter import (
     FixedSizeStrategy,
     HeadingAwareStrategy,
     SentenceStrategy,
