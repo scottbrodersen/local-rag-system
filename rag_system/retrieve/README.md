@@ -12,7 +12,7 @@ The package has three layers:
 | --- | --- | --- |
 | Front end | `Console` (`console.py`) | Interactive session: prompts for questions, streams answers, prints sources, handles commands and errors. |
 | Agent | `AnswerAgent` (`agent/answer_generator.py`) | Orchestrates one question: search → optional re-rank → build prompt → LLM → response with citations and confidence. |
-| Search | `HybridSearcher` (`search/hybrid_search.py`) | Runs dense (semantic) and sparse (keyword) search in parallel and merges the results. |
+| Search | `HybridSearcher` (`search/hybrid_search.py`) | Runs the dense (semantic) and sparse (keyword) legs sequentially, then merges the ranked lists. |
 
 Supporting pieces:
 
@@ -28,8 +28,9 @@ Supporting pieces:
 - **`SearchResult` / `SearchResults`** (`search/models.py`) — data
   models; each result carries its RRF score plus the raw dense/sparse
   scores and (if applied) the rerank score.
-- **`EmbeddingError` / `VectorStoreError`** (`search/errors.py`) —
-  distinguish infrastructure outages from a legitimate "no matches".
+- **`SearchError`** and its subclasses **`EmbeddingError`** /
+  **`VectorStoreError`** (`search/errors.py`) — distinguish
+  infrastructure outages from a legitimate "no matches".
 
 ## How it works
 
@@ -64,6 +65,8 @@ For each question, `AnswerAgent` runs this pipeline:
 
 - Search returned no chunks → fixed "I don't have information about
   that in the documents" message (no LLM call, no turn recorded).
+- Re-ranker dropped every candidate (all scored below `min_confidence`)
+  → same no-info message (no LLM call, no turn recorded).
 - LLM unavailable or empty completion → fixed "currently unavailable"
   message (no turn recorded, so the user can just retry).
 - Embedding or Qdrant failure → raised as `EmbeddingError` /
@@ -124,7 +127,7 @@ Defaults are shown in parentheses.
 | --- | --- | --- |
 | `api_url` | `http://localhost:9931/v1` | OpenAI-compatible endpoint of the local chat-model server. |
 | `model` | `chat-model` | Model name/alias the server serves the chat model under. |
-| `max_tokens` | `2048` | Maximum output tokens per response (must be ≥ 1). |
+| `max_tokens` | `8192` | Maximum output tokens per response (must be ≥ 1). |
 | `temperature` | `0.1` | Sampling temperature, kept low for factual answers (must be 0.0–2.0). |
 
 **Decision:** `max_tokens` should comfortably exceed your longest
@@ -198,9 +201,23 @@ The retrieval workflow also depends on two sections owned by `ingest`:
 
 - **`embedding`** — the embedder used to embed *queries* at search
   time must match the one used to embed *documents* at ingest time
-  (same `api_url`, `model`, and `sparse: true`). If ingest ran with
-  sparse vectors enabled, keep it enabled here or the sparse leg will
-  find nothing.
-- **`qdrant`** — `storage_path`, `collection_name`, `vector_size`, and
-  `distance` must match what ingest wrote. A mismatched collection name
-  surfaces as `VectorStoreError` ("collection is missing").
+  (same `api_url` and `model`, so query and document vectors live in
+  the same space). Note the sparse leg is asymmetric: the retrieve
+  side *always* generates a sparse query vector (the `sparse` config
+  flag is not consulted at query time), so what matters is whether
+  **ingest** ran with `sparse: true` — that is what gives the
+  collection a sparse vector space. If ingest ran dense-only, the
+  sparse leg does not quietly find nothing: querying a collection
+  with no sparse space is a hard error, and every question fails with
+  `VectorStoreError`.
+- **`qdrant`** — `storage_path` and `collection_name` must point at
+  the data ingest wrote, and `vector_size` must match (a
+  wrong-dimensional query vector is rejected). A mismatched name or
+  path does *not* raise an error: the console calls
+  `create_or_load_collection()`, which silently creates a fresh empty
+  collection, so every question gets the "no information" fallback —
+  if results look empty, check the log for a `Creating collection …`
+  line. (`distance` is fixed at collection creation and does not
+  affect queries, so a mismatched value is harmless here; and
+  `VectorStoreError` for a missing collection only occurs when the
+  store is used directly, without creating the collection first.)

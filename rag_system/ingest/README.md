@@ -31,8 +31,8 @@ The ingest module transforms unstructured PDF documents into searchable vector e
 |-------|--------|-------------|
 | 1 | `PDFProcessor` | Extracts text and headings from PDF files using `pdfplumber` |
 | 2 | `TextSplitter` | Splits extracted text into semantically coherent chunks using configurable strategies |
-| 3 | `Embedder` | Generates dense (semantic) and sparse (keyword) embeddings via an OpenAI-compatible API |
-| 4 | `QdrantStore` | Persists chunks as hybrid-search vectors in an in-process Qdrant instance |
+| 3 | `Embedder` | Generates dense (semantic) embeddings via an OpenAI-compatible API; sparse (keyword) vectors are generated client-side |
+| 4 | `QdrantStore` | Persists chunks in an in-process Qdrant instance — hybrid dense + sparse vectors by default, dense-only when `embedding.sparse` is false |
 
 ## Quick Start
 
@@ -61,7 +61,7 @@ flowchart LR
 
     subgraph Extraction [Text Extraction]
         PROC[PDFProcessor<br/>pdfplumber]
-        HEAD[Heading Detection<br/>font-size + bold analysis]
+        HEAD[Heading Detection<br/>font-size + bold + whitespace]
     end
 
     subgraph Splitting [Text Chunking]
@@ -78,8 +78,8 @@ flowchart LR
     end
 
     subgraph Storage [Vector Database]
-        QDRANT[QdrantCollection<br/>rag_chunks]
-        PAYLOAD[Payload: file_path,<br/>page_number, text, file_hash]
+        QDRANT[QdrantStore<br/>rag_chunks]
+        PAYLOAD[Payload: file_path, page_number,<br/>chunk_index, text, file_hash]
     end
 
     P1 & P2 --> PROC
@@ -99,13 +99,13 @@ flowchart LR
 
 1. **Document Discovery** — The pipeline resolves document paths from `config.yaml` or CLI `--documents` flags. It supports individual files, directories (recursive `*.pdf` glob), and glob patterns.
 
-2. **Text Extraction** — Each PDF is opened with `pdfplumber`. Text is extracted page-by-page. Headings are detected using font-size analysis (words significantly larger than the body text mode) and bold typeface detection.
+2. **Text Extraction** — Each PDF is opened with `pdfplumber`. Text is extracted page-by-page. Heading detection works in four steps: (1) find the page's modal (body) font height; (2) flag candidate words whose font height is at least `heading_size_ratio` × the body height (default 1.2) or whose font name contains "Bold"/"Black"; (3) group candidate words into lines by y-position; (4) confirm a line as a heading when the vertical gap above it is at least ~1× the body height (the first line on a page is always accepted). Purely numeric lines (page numbers) are never treated as headings.
 
 3. **Text Splitting** — The selected strategy splits page text into chunks. Headings are preserved within chunks to maintain context. Overlap is applied per strategy: `heading_aware` overlaps only chunks split mid-section (never at heading boundaries), while `sentence` and `fixed_size` overlap all consecutive chunks.
 
-4. **Embedding** — Chunks are sent in batches to the embedding server's OpenAI-compatible `/v1/embeddings` endpoint. Both dense vectors (from the model) and sparse vectors (client-side TF-IDF-style scoring) are generated.
+4. **Embedding** — Chunks are sent in batches to the embedding server's OpenAI-compatible `/v1/embeddings` endpoint. Dense vectors come from the model; sparse vectors are generated client-side from term-frequency scores (each token scored `0.5 + 0.5 × tf/max_tf` — a max-frequency normalization, not TF-IDF).
 
-5. **Storage** — Old chunks for each file are deleted first (enabling re-ingestion of updated documents), then new chunks with both vector types are upserted into Qdrant with typed payload indexes for efficient filtering.
+5. **Storage** — Old chunks for each file are deleted first (enabling re-ingestion of updated documents), then the new chunks are upserted into Qdrant (with both dense and sparse vectors when `embedding.sparse` is enabled) using typed payload indexes for efficient filtering.
 
 ## Document Update Strategy
 
@@ -125,7 +125,7 @@ Because deletion relies on filtering by `file_path`, if a document is moved or r
 
 - **Use stable, canonical paths** for all documents. Prefer absolute paths or consistently relative paths.
 - **Avoid moving or renaming** documents between runs. If a document must be relocated, delete the collection or manually remove stale chunks before re-ingesting.
-- **Content changes within the same path** are handled seamlessly — only the chunks whose content hash differs will be inserted as new points.
+- **Content changes within the same path** are handled seamlessly — the file's existing chunks are deleted and the full new chunk set is re-upserted on every run (chunk IDs embed a content hash, so re-ingesting an unchanged file produces identical point IDs and is idempotent).
 - **Check the summary output** after each run. The log line `Removed N stale chunk(s) for '...'` confirms that old records were found and deleted.
 
 ## Configuration
@@ -148,8 +148,9 @@ documents:
 chunking:
   strategy: heading_aware      # One of: heading_aware, sentence, fixed_size
   chunk_size: 500              # Target chunk size in characters
-  overlap: 50                  # Previous chunk's tail prepended to the next (chars; heading_aware: mid-section splits only)
+  overlap: 50                  # Chars of previous chunk's tail prepended to the next (heading_aware: mid-section splits only; sentence/fixed_size: across pages only)
   max_chunk_size: 1000         # Hard limit — splits if exceeded
+  heading_size_ratio: 1.2      # heading_aware: word is a heading candidate if font height >= body height × this
 
 # Embedding settings
 embedding:
@@ -185,8 +186,9 @@ Paths are resolved to absolute and sorted alphabetically for deterministic proce
 |-----------|---------|-------------|
 | `strategy` | `heading_aware` | Which text splitting strategy to use |
 | `chunk_size` | `500` | Target size for each chunk in characters |
-| `overlap` | `50` | Characters of the previous chunk's tail prepended to the next chunk (for `heading_aware`, only when the chunk is split mid-section — never at heading boundaries) |
+| `overlap` | `50` | Characters of the previous chunk's tail prepended to the next chunk. `heading_aware`: only mid-section splits, never at heading boundaries. `sentence`: across pages only (within-page overlap is sentence-based). `fixed_size`: across pages only |
 | `max_chunk_size` | `1000` | Hard cap — chunks exceeding this are split regardless |
+| `heading_size_ratio` | `1.2` | Heading-candidate threshold (`heading_aware` only) — a word whose font height is at least body height × this (or a Bold/Black typeface) is a heading candidate; must be > 1.0 |
 
 **CLI override**: Use `--documents` to override the document list at runtime.
 
@@ -216,7 +218,7 @@ The embedder implements:
 | `distance` | `Cosine` | Distance metric for similarity search |
 | `timeout` | `30` | HTTP request timeout in seconds |
 
-The collection stores **hybrid vectors**: both dense (semantic similarity) and sparse (keyword matching). Payload fields (`file_path`, `file_hash`, `page_number`, `chunk_index`, `text`) are indexed for efficient filtering.
+With `embedding.sparse: true` (the default) the collection stores **hybrid vectors**: both dense (semantic similarity) and sparse (keyword matching); with `sparse: false` it is dense-only and a chunk needs only a dense vector to be stored. Payload fields (`file_path`, `file_hash`, `page_number`, `chunk_index`, `text`) are indexed for efficient filtering.
 
 ## Chunking Strategy Guide
 
@@ -228,8 +230,8 @@ Choosing the right strategy depends on your document types and search requiremen
 |--------|-----------------|------------|--------------|
 | **Best for** | Structured docs (reports, manuals, books) | Narrative text, articles | Technical docs, code, tables |
 | **Semantic coherence** | ★★★★★ High — respects document structure | ★★★☆☆ Medium — sentence breaks can split ideas | ★★☆☆☆ Low — arbitrary boundaries |
-| **Heading preservation** | Headings prepended to each chunk | Heading context added as prefix | Heading context added as prefix |
-| **Overlap behavior** | Mid-section only — heading-boundary chunks are emitted verbatim | All consecutive chunks | All consecutive chunks |
+| **Heading preservation** | Headings prepended to their section's text | `Context:` prefix on the page (first chunk only) | `Context:` prefix on the page (first chunk only) |
+| **Overlap behavior** | Mid-section only — heading-boundary chunks are emitted verbatim | Within page: ~half of previous chunk's sentences; across pages: `overlap` chars | No overlap within a page; `overlap` chars across pages only |
 | **Predictable chunk size** | Variable (section-dependent) | Variable (sentence-dependent) | Fixed within tolerance |
 | **Complexity** | Highest | Medium | Lowest |
 
@@ -239,7 +241,7 @@ Choosing the right strategy depends on your document types and search requiremen
 
 Use this when your PDFs have clear structural elements — chapters, sections, numbered headings. This strategy:
 - Splits at heading boundaries whenever possible
-- Preserves the heading in each chunk for context
+- Preserves headings within the chunks that contain their sections
 - Falls back to size-based splitting when sections are too large
 - Applies overlap **only at mid-section boundaries** — chunks that begin a new section are emitted verbatim, so a heading never carries dead text from the previous section
 
@@ -261,7 +263,7 @@ Note the second chunk starts cleanly at its heading: `heading_aware` does not ca
 
 #### `sentence`
 
-Splits at sentence boundaries (`.`, `!`, `?`) and assembles sentences into chunks that respect `chunk_size`. Prepends heading context as a prefix.
+Splits at sentence boundaries (`.`, `!`, `?`) and assembles sentences into chunks that respect `chunk_size`. A `Context: <headings>` line is prepended to the page text **before** splitting, so only the first chunk of each page carries the heading context.
 
 **Ideal for**: News articles, blog posts, prose — documents without clear structural markers but with well-formed sentences.
 
@@ -272,7 +274,7 @@ Splits at sentence boundaries (`.`, `!`, `?`) and assembles sentences into chunk
 
 #### `fixed_size`
 
-Splits text into roughly equal-sized character chunks, breaking at whitespace/newlines near the boundary for clean splits. Also prepends heading context.
+Splits text into roughly equal-sized character chunks, breaking at whitespace/newlines near the boundary for clean splits. A `Context: <headings>` line is prepended to the page text before splitting (first chunk of each page only).
 
 **Ideal for**: Documents where you need predictable chunk sizes — batch processing, performance-sensitive pipelines, or documents with unusual formatting.
 
@@ -283,7 +285,7 @@ Splits text into roughly equal-sized character chunks, breaking at whitespace/ne
 
 ### Overlap Configuration
 
-The `overlap` parameter controls how many characters of the previous chunk are prepended to the next. This is critical for:
+The `overlap` parameter controls how many characters of the previous chunk are prepended to the next — but how far it reaches depends on the strategy (see per-strategy semantics below). This is critical for:
 
 - **Continuity**: Ensures sentences or ideas spanning chunk boundaries are captured in both chunks
 - **Search recall**: A query term near a boundary appears in both chunks, increasing match probability
@@ -291,7 +293,8 @@ The `overlap` parameter controls how many characters of the previous chunk are p
 **Per-strategy semantics**:
 
 - `heading_aware`: Overlap is applied **only where a chunk is split in the middle of a section** — the size-based sub-chunks of an oversized section, and a page that continues a section from the previous page. Chunks that begin a new section (a heading boundary) are emitted verbatim, whether the boundary falls within a page or across pages.
-- `sentence` / `fixed_size`: Overlap is applied to **every consecutive chunk** (within and across pages).
+- `sentence`: Within a page, overlap is measured in **sentences** — each new chunk starts with roughly half of the previous chunk's sentences, independent of the `overlap` setting. The `overlap` character setting applies only **across page boundaries**.
+- `fixed_size`: No overlap is applied within a page; the `overlap` character setting applies only **across page boundaries**.
 
 **Guidelines**:
 - `overlap = 0`: No overlap. Fastest but may lose context at boundaries.
@@ -331,7 +334,7 @@ rag_system/ingest/
 
 The pipeline emits structured logs:
 - **INFO**: File processing progress, chunk counts, upsert results
-- **DEBUG**: Token rate-limit tracking, strategy details
+- **DEBUG**: Token rate-limit pauses (the embedder is the only component that logs at DEBUG level)
 - **WARNING**: Empty chunks, skipped chunks (missing vectors)
 - **ERROR**: Extraction failures, embedding errors, upsert exceptions
 
