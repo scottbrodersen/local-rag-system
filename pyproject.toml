@@ -3,16 +3,23 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vector-ingest-agent"
+name = "local-rag-system"
 version = "0.1.0"
 description = "RAG system — ingest PDFs into Qdrant and retrieve grounded answers"
 requires-python = ">=3.11"
 dependencies = [
-    "qdrant-client",
-    "pydantic",
-    "pydantic-settings[yaml]",
-    "pdfplumber",
-    "openai",
+    "qdrant-client>=1.20",
+    "pydantic>=2.14",
+    "pydantic-settings[yaml]>=2.16",
+    "pdfplumber>=0.11",
+    "pdfminer.six>=20260107",
+    "PyYAML>=6.0",
+    "openai>=3.57",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9",
 ]
 
 [project.scripts]

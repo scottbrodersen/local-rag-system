@@ -29,3 +29,5 @@ qdrant_data/
 # Local config
 models.ini
 *.ini
+
+data/

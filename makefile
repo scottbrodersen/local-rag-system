@@ -14,7 +14,7 @@ help:
 	@echo "RAG System"
 	@echo ""
 	@echo "Targets:"
-	@echo "  install   Install dependencies from requirements.txt"
+	@echo "  install   Create .venv and install the package (editable, with dev deps)"
 	@echo "  ingest    Run the ingestion pipeline (process PDFs → Qdrant)"
 	@echo "  retrieve  Start the interactive Q&A console over ingested documents"
 	@echo "  server    Start the local LLM server (llama-server + models.ini)"
@@ -33,7 +33,7 @@ install:
 		$(PYTHON) -m venv .venv; \
 	fi
 	. .venv/bin/activate && pip install --upgrade pip
-	. .venv/bin/activate && pip install -e .
+	. .venv/bin/activate && pip install -e '.[dev]'
 	@echo "Dependencies installed."
 
 # ------------------------------------------------------------------

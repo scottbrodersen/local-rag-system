@@ -1,4 +1,4 @@
-# RAG Vector Ingest Agent
+# Local RAG System
 
 A local retrieval-augmented generation (RAG) system with two workflows:
 
@@ -42,7 +42,7 @@ or manually:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install -e '.[dev]'
 ```
 
 ## Quick Start
@@ -112,7 +112,7 @@ The sub-packages remain independently runnable:
 ```bash
 python -m rag_system.ingest.pipeline [options]   # same as: python main.py ingest
 python -m rag_system.retrieve.console [options]  # same as: python main.py retrieve
-rag-ingest [options]                             # console script installed by pip install -e .
+rag-ingest [options]                             # console script installed by pip install -e '.[dev]'
 ```
 
 Inside the retrieve console, ask questions and use the commands `/clear` (reset the conversation), `/status` (session info), and `/quit` (exit).
@@ -140,7 +140,7 @@ Full configuration references — defaults, validation rules, and guidance for e
 
 | Target | Description |
 | --- | --- |
-| `install` | Create `.venv` and install the package (editable) |
+| `install` | Create `.venv` and install the package with dev dependencies (editable) |
 | `ingest` | Run the ingestion pipeline (`python main.py ingest`) |
 | `retrieve` | Start the interactive Q&A console (`python main.py retrieve`) |
 | `server` | Start the local model server via llama-server (requires a local, gitignored `models.ini` preset) |
@@ -155,3 +155,6 @@ Full configuration references — defaults, validation rules, and guidance for e
 make test                    # full suite
 make test ARGS="-k rerank"   # pass extra pytest arguments
 ```
+## Dev Environment
+
+Developed and tested on a MacBook Pro M2 Max 32 GB running Qwen3.8-27B-Q4_0 and nomic-embed-text-v1.5.f16 on llama.cpp.
