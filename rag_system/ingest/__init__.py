@@ -9,6 +9,7 @@ from rag_system.ingest.chunking.text_splitter import (
     HeadingAwareStrategy,
     SentenceStrategy,
     SplitterConfig,
+    StrategySplit,
     TextSplitter,
 )
 from rag_system.ingest.embedding.embedder import Embedder, EmbeddingResult
@@ -25,5 +26,6 @@ __all__ = [
     "QdrantStore",
     "SentenceStrategy",
     "SplitterConfig",
+    "StrategySplit",
     "TextSplitter",
 ]

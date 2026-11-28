@@ -101,7 +101,7 @@ flowchart LR
 
 2. **Text Extraction** — Each PDF is opened with `pdfplumber`. Text is extracted page-by-page. Headings are detected using font-size analysis (words significantly larger than the body text mode) and bold typeface detection.
 
-3. **Text Splitting** — The selected strategy splits page text into chunks. Headings are preserved within chunks to maintain context. Consecutive chunks overlap by the configured amount for continuity.
+3. **Text Splitting** — The selected strategy splits page text into chunks. Headings are preserved within chunks to maintain context. Overlap is applied per strategy: `heading_aware` overlaps only chunks split mid-section (never at heading boundaries), while `sentence` and `fixed_size` overlap all consecutive chunks.
 
 4. **Embedding** — Chunks are sent in batches to the embedding server's OpenAI-compatible `/v1/embeddings` endpoint. Both dense vectors (from the model) and sparse vectors (client-side TF-IDF-style scoring) are generated.
 
@@ -148,7 +148,7 @@ documents:
 chunking:
   strategy: heading_aware      # One of: heading_aware, sentence, fixed_size
   chunk_size: 500              # Target chunk size in characters
-  overlap: 50                  # Overlap between consecutive chunks (chars)
+  overlap: 50                  # Previous chunk's tail prepended to the next (chars; heading_aware: mid-section splits only)
   max_chunk_size: 1000         # Hard limit — splits if exceeded
 
 # Embedding settings
@@ -185,7 +185,7 @@ Paths are resolved to absolute and sorted alphabetically for deterministic proce
 |-----------|---------|-------------|
 | `strategy` | `heading_aware` | Which text splitting strategy to use |
 | `chunk_size` | `500` | Target size for each chunk in characters |
-| `overlap` | `50` | Characters shared between consecutive chunks |
+| `overlap` | `50` | Characters of the previous chunk's tail prepended to the next chunk (for `heading_aware`, only when the chunk is split mid-section — never at heading boundaries) |
 | `max_chunk_size` | `1000` | Hard cap — chunks exceeding this are split regardless |
 
 **CLI override**: Use `--documents` to override the document list at runtime.
@@ -229,6 +229,7 @@ Choosing the right strategy depends on your document types and search requiremen
 | **Best for** | Structured docs (reports, manuals, books) | Narrative text, articles | Technical docs, code, tables |
 | **Semantic coherence** | ★★★★★ High — respects document structure | ★★★☆☆ Medium — sentence breaks can split ideas | ★★☆☆☆ Low — arbitrary boundaries |
 | **Heading preservation** | Headings prepended to each chunk | Heading context added as prefix | Heading context added as prefix |
+| **Overlap behavior** | Mid-section only — heading-boundary chunks are emitted verbatim | All consecutive chunks | All consecutive chunks |
 | **Predictable chunk size** | Variable (section-dependent) | Variable (sentence-dependent) | Fixed within tolerance |
 | **Complexity** | Highest | Medium | Lowest |
 
@@ -240,6 +241,7 @@ Use this when your PDFs have clear structural elements — chapters, sections, n
 - Splits at heading boundaries whenever possible
 - Preserves the heading in each chunk for context
 - Falls back to size-based splitting when sections are too large
+- Applies overlap **only at mid-section boundaries** — chunks that begin a new section are emitted verbatim, so a heading never carries dead text from the previous section
 
 **Ideal for**: Legal documents, technical manuals, textbooks, policy documents — anything with hierarchical structure.
 
@@ -254,6 +256,8 @@ Table 3.1: User schema columns..."
 POST /api/v1/chunks
 Creates a new chunk..."
 ```
+
+Note the second chunk starts cleanly at its heading: `heading_aware` does not carry the previous chunk's tail across section boundaries.
 
 #### `sentence`
 
@@ -284,12 +288,17 @@ The `overlap` parameter controls how many characters of the previous chunk are p
 - **Continuity**: Ensures sentences or ideas spanning chunk boundaries are captured in both chunks
 - **Search recall**: A query term near a boundary appears in both chunks, increasing match probability
 
+**Per-strategy semantics**:
+
+- `heading_aware`: Overlap is applied **only where a chunk is split in the middle of a section** — the size-based sub-chunks of an oversized section, and a page that continues a section from the previous page. Chunks that begin a new section (a heading boundary) are emitted verbatim, whether the boundary falls within a page or across pages.
+- `sentence` / `fixed_size`: Overlap is applied to **every consecutive chunk** (within and across pages).
+
 **Guidelines**:
 - `overlap = 0`: No overlap. Fastest but may lose context at boundaries.
 - `overlap = chunk_size * 0.05–0.15` (5–15%): Recommended starting point.
 - Higher overlap: Better recall but more storage and slower search.
 
-**Trade-off**: Higher overlap means more chunks and larger storage, but better retrieval quality for boundary-spanning content.
+**Trade-off**: Higher overlap means larger chunks and more storage, but better retrieval quality for boundary-spanning content.
 
 ### Chunk Size Guidelines
 

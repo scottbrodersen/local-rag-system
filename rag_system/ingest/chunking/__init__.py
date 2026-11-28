@@ -10,6 +10,7 @@ from rag_system.ingest.chunking.text_splitter import (
     HeadingAwareStrategy,
     SentenceStrategy,
     SplitterConfig,
+    StrategySplit,
     TextSplitter,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "PDFProcessor",
     "SentenceStrategy",
     "SplitterConfig",
+    "StrategySplit",
     "TextSplitter",
 ]

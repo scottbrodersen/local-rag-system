@@ -10,6 +10,7 @@ from rag_system.ingest.chunking.text_splitter import (
     HeadingAwareStrategy,
     SentenceStrategy,
     SplitterConfig,
+    StrategySplit,
     TextSplitter,
     _assemble_chunks,
     _split_by_size,
@@ -324,11 +325,15 @@ class TestTextSplitter:
 
 
 class TestHeadingAwareOverlap:
-    """heading_aware must honour cfg.overlap between consecutive chunks.
+    """heading_aware overlap policy: mid-section boundaries only.
 
-    ``_merge_to_chunks`` (within a page) and ``_finalize_chunks`` (between
-    pages) must both surface the configured overlap, and together they must
-    not apply it twice to the same boundary.
+    Overlap is applied **only where a chunk is split in the middle of a
+    section** (size-based sub-chunks of an oversized section).  Chunks
+    that begin a new section (a heading boundary) are emitted verbatim —
+    neither ``_merge_to_chunks`` (within a page) nor
+    ``_finalize_chunks`` (across pages) may prepend the previous chunk's
+    tail to them.  Where overlap does apply, it must be applied exactly
+    once.
     """
 
     @staticmethod
@@ -347,27 +352,32 @@ class TestHeadingAwareOverlap:
             headings=[f"Section {i}" for i in range(1, n_sections + 1)],
         )
 
-    def test_consecutive_chunks_share_overlap(self):
-        """Each chunk (beyond the first) starts with the previous chunk's tail."""
+    def test_section_boundary_chunks_do_not_overlap(self):
+        """Chunks that begin a new section must not carry the previous tail."""
         page = self._make_page(3)
         cfg = SplitterConfig(
             strategy="heading_aware", chunk_size=100, overlap=20, max_chunk_size=500
         )
-        # chunk_size=100 < section length (~290) => every section flushes
-        # its own chunk, so consecutive-chunk boundaries are exercised.
+        # chunk_size=100 < section length (~320) => every section flushes
+        # its own chunk, so every boundary is a section (heading) boundary.
         splitter = TextSplitter(cfg)
         chunks = splitter.split_single_page(page)
 
-        assert len(chunks) >= 3
+        assert len(chunks) == 3
+        for i, c in enumerate(chunks):
+            # Every chunk starts at its heading — no prepended tail.
+            assert c.text.startswith(f"Section {i + 1}"), (
+                f"Chunk {i} should start at its heading, got {c.text[:40]!r}"
+            )
         for prev, cur in zip(chunks, chunks[1:]):
-            expected = prev.text[-cfg.overlap :]
-            assert cur.text.startswith(expected), (
-                f"Chunk should start with previous tail {expected!r}, "
-                f"but starts with {cur.text[:30]!r}"
+            assert not cur.text.startswith(prev.text[-cfg.overlap :]), (
+                f"Heading-boundary chunk must not overlap, but starts with "
+                f"{cur.text[:30]!r}"
             )
 
-    def test_split_applies_overlap_exactly_once(self):
-        """The pipeline path (split) must not stack merge + finalize overlap."""
+    def test_split_does_not_overlap_section_boundaries(self):
+        """The pipeline path (split → _finalize_chunks) must not re-apply
+        overlap at section boundaries the strategy left clean."""
         page = self._make_page(3)
         cfg = SplitterConfig(
             strategy="heading_aware", chunk_size=100, overlap=20, max_chunk_size=500
@@ -375,11 +385,38 @@ class TestHeadingAwareOverlap:
         splitter = TextSplitter(cfg)
         chunks = splitter.split([page])
 
+        assert len(chunks) == 3
+        for i, c in enumerate(chunks):
+            assert c.text.startswith(f"Section {i + 1}"), (
+                f"Chunk {i} should start at its heading, got {c.text[:40]!r}"
+            )
+        for prev, cur in zip(chunks, chunks[1:]):
+            assert not cur.text.startswith(prev.text[-cfg.overlap :]), (
+                f"Heading-boundary chunk must not overlap, but starts with "
+                f"{cur.text[:30]!r}"
+            )
+
+    def test_split_does_not_stack_overlap_on_subchunks(self):
+        """Mid-section sub-chunks get overlap exactly once through split()."""
+        big_body = " ".join(f"big_{i}" for i in range(300))  # > max_chunk_size
+        page = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text=f"Section 1\n{big_body}",
+            headings=["Section 1"],
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=20, max_chunk_size=150
+        )
+        splitter = TextSplitter(cfg)
+        chunks = splitter.split([page])
+
         assert len(chunks) >= 3
+        assert chunks[0].text.startswith("Section 1")
         for prev, cur in zip(chunks, chunks[1:]):
             expected = prev.text[-cfg.overlap :]
             assert cur.text.startswith(expected), (
-                f"Chunk should start with previous tail {expected!r}"
+                f"Sub-chunk should start with previous tail {expected!r}"
             )
             # Strip one overlap (+ separator); the next copy of the same
             # tail must NOT follow — that would be a double application.
@@ -404,12 +441,121 @@ class TestHeadingAwareOverlap:
         chunks = splitter.split_single_page(page)
 
         assert len(chunks) >= 3
+        # The first sub-chunk starts at the heading (no overlap); the rest
+        # are mid-section splits and carry the previous sub-chunk's tail.
+        assert chunks[0].text.startswith("Section 1")
         for prev, cur in zip(chunks, chunks[1:]):
             expected = prev.text[-cfg.overlap :]
             assert cur.text.startswith(expected), (
-                f"Chunk should start with previous tail {expected!r}, "
+                f"Sub-chunk should start with previous tail {expected!r}, "
                 f"but starts with {cur.text[:30]!r}"
             )
+
+    def test_mixed_section_and_subchunk_boundaries(self):
+        """Overlap only where the boundary falls mid-section.
+
+        Layout: small section → oversized section (sub-chunks) → small
+        section.  Only the sub-chunk boundaries may carry overlap.
+        """
+        small1 = " ".join(f"a_{i}" for i in range(15))
+        big = " ".join(f"big_{i}" for i in range(300))
+        small2 = " ".join(f"z_{i}" for i in range(15))
+        page = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text=f"Section 1\n{small1}\n\nSection 2\n{big}\n\nSection 3\n{small2}",
+            headings=["Section 1", "Section 2", "Section 3"],
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=200, overlap=20, max_chunk_size=250
+        )
+        splitter = TextSplitter(cfg)
+        chunks = splitter.split([page])
+
+        # Section 1 alone: it does not fit together with what follows.
+        assert chunks[0].text.startswith("Section 1"), f"got {chunks[0].text[:40]!r}"
+
+        # Sub-chunks of Section 2: the first starts at the heading (no
+        # overlap with Section 1), the rest carry the previous tail.
+        sub = [c for c in chunks if "big_" in c.text]
+        assert len(sub) >= 2
+        assert sub[0].text.startswith("Section 2"), f"got {sub[0].text[:40]!r}"
+        assert not sub[0].text.startswith(chunks[0].text[-cfg.overlap :])
+        for prev, cur in zip(sub, sub[1:]):
+            assert cur.text.startswith(prev.text[-cfg.overlap :]), (
+                f"Sub-chunk should start with previous tail, "
+                f"but starts with {cur.text[:30]!r}"
+            )
+
+        # Section 3: starts at its heading, no overlap with the last sub-chunk.
+        last = chunks[-1]
+        assert last.text.startswith("Section 3"), f"got {last.text[:40]!r}"
+        assert not last.text.startswith(sub[-1].text[-cfg.overlap :])
+
+    def test_cross_page_no_overlap_when_next_page_starts_with_heading(self):
+        """_finalize_chunks must not overlap a page whose first chunk
+        starts a new section."""
+        page1 = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text="Section 1\n" + " ".join(f"p1_{i}" for i in range(300)),
+            headings=["Section 1"],
+        )
+        page2 = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=2,
+            text="Section 2\n" + " ".join(f"p2_{i}" for i in range(15)),
+            headings=["Section 2"],
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=20, max_chunk_size=150
+        )
+        splitter = TextSplitter(cfg)
+        chunks = splitter.split([page1, page2])
+
+        p1 = [c for c in chunks if c.page_number == 1]
+        p2 = [c for c in chunks if c.page_number == 2]
+        assert p1 and p2
+
+        # Page 1: mid-section sub-chunks still overlap within the page...
+        for prev, cur in zip(p1, p1[1:]):
+            assert cur.text.startswith(prev.text[-cfg.overlap :])
+        # ...but page 2's first chunk starts at its heading: no
+        # cross-page overlap.
+        assert p2[0].text.startswith("Section 2"), f"got {p2[0].text[:40]!r}"
+        assert not p2[0].text.startswith(p1[-1].text[-cfg.overlap :])
+
+    def test_cross_page_overlap_when_next_page_continues_section(self):
+        """A page that starts mid-section (no heading) still receives the
+        cross-page overlap, as before."""
+        page1 = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text="Section 1\n" + " ".join(f"p1_{i}" for i in range(300)),
+            headings=["Section 1"],
+        )
+        page2 = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=2,
+            text=" ".join(f"p2_{i}" for i in range(15)),
+            headings=[],
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=20, max_chunk_size=150
+        )
+        splitter = TextSplitter(cfg)
+        chunks = splitter.split([page1, page2])
+
+        p1 = [c for c in chunks if c.page_number == 1]
+        p2 = [c for c in chunks if c.page_number == 2]
+        assert p1 and p2
+        # Page 2 starts with body text (a continuation) → cross-page
+        # overlap is applied.
+        expected = p1[-1].text[-cfg.overlap :]
+        assert p2[0].text.startswith(expected), (
+            f"Continuation chunk should start with previous tail {expected!r}, "
+            f"but starts with {p2[0].text[:30]!r}"
+        )
 
     def test_zero_overlap_leaves_chunks_untouched(self):
         """With overlap=0 no chunk may be prefixed with the previous tail."""
@@ -425,6 +571,26 @@ class TestHeadingAwareOverlap:
             # Arbitrary non-zero tail; sections use unique tokens, so a match
             # would only be possible if overlap prepending happened.
             assert not cur.text.startswith(prev.text[-30:])
+
+
+class TestStrategySplit:
+    """Tests for the StrategySplit result type."""
+
+    def test_missing_flags_default_to_overlap_allowed(self):
+        result = StrategySplit(chunks=["a", "b", "c"])
+        assert result.no_overlap == [False, False, False]
+
+    def test_partial_flags_are_padded(self):
+        result = StrategySplit(chunks=["a", "b", "c"], no_overlap=[True])
+        assert result.no_overlap == [True, False, False]
+
+    def test_excess_flags_are_truncated(self):
+        result = StrategySplit(chunks=["a"], no_overlap=[True, False, True])
+        assert result.no_overlap == [True]
+
+    def test_empty_split(self):
+        result = StrategySplit(chunks=[])
+        assert result.no_overlap == []
 
 
 class TestIsHeadingLine:
@@ -518,24 +684,24 @@ class TestStrategies:
     def test_heading_aware_with_no_text(self):
         strat = HeadingAwareStrategy()
         result = strat.split_text("", ["Heading"], SplitterConfig())
-        assert result == []
+        assert result.chunks == []
 
     def test_sentence_with_no_text(self):
         strat = SentenceStrategy()
         result = strat.split_text("", [], SplitterConfig())
-        assert result == []
+        assert result.chunks == []
 
     def test_fixed_size_with_no_text(self):
         strat = FixedSizeStrategy()
         result = strat.split_text("", [], SplitterConfig())
-        assert result == []
+        assert result.chunks == []
 
     def test_heading_aware_respects_max_chunk_size(self, sample_page_long):
         cfg = SplitterConfig(chunk_size=200, max_chunk_size=300, overlap=0)
         strat = HeadingAwareStrategy()
         result = strat.split_text(sample_page_long.text, sample_page_long.headings, cfg)
 
-        for chunk in result:
+        for chunk in result.chunks:
             assert len(chunk) <= cfg.max_chunk_size
 
 
