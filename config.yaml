@@ -4,7 +4,7 @@
 
 # Documents to process (absolute or relative paths)
 documents:
-  - ./data/document.pdf
+  - ./data/*.pdf
 
 # Chunking settings
 chunking:

@@ -102,6 +102,49 @@ class TestCollectPdfPaths:
         pdfs = _collect_pdf_paths([beta_path, alpha_path])
         assert pdfs == sorted(pdfs)
 
+    def test_expands_glob_pattern(self, tmp_path, monkeypatch):
+        """Glob patterns like '*.pdf' should expand to matching files."""
+        (tmp_path / "a.pdf").write_text("x")
+        (tmp_path / "b.pdf").write_text("x")
+        (tmp_path / "c.txt").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        pdfs = _collect_pdf_paths(["*.pdf"])
+        pdf_names = {Path(p).name for p in pdfs}
+        assert pdf_names == {"a.pdf", "b.pdf"}
+
+    def test_expands_relative_glob_with_dir_prefix(self, tmp_path, monkeypatch):
+        """The config.yaml pattern './data/*.pdf' must find PDFs in data/."""
+        data = tmp_path / "data"
+        data.mkdir()
+        (data / "doc1.pdf").write_text("x")
+        (data / "doc2.pdf").write_text("x")
+        (data / "notes.txt").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        pdfs = _collect_pdf_paths(["./data/*.pdf"])
+        pdf_names = {Path(p).name for p in pdfs}
+        assert pdf_names == {"doc1.pdf", "doc2.pdf"}
+
+    def test_expands_recursive_glob(self, tmp_path, monkeypatch):
+        """'**/*.pdf' should match PDFs at any depth."""
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (tmp_path / "root.pdf").write_text("x")
+        (sub / "nested.pdf").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        pdfs = _collect_pdf_paths(["**/*.pdf"])
+        pdf_names = {Path(p).name for p in pdfs}
+        assert pdf_names == {"root.pdf", "nested.pdf"}
+
+    def test_glob_matching_nothing_returns_empty(self, tmp_path, monkeypatch):
+        """A glob that matches no PDFs should return an empty list."""
+        (tmp_path / "readme.txt").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        assert _collect_pdf_paths(["*.pdf"]) == []
+
 
 # ------------------------------------------------------------------
 # _resolve_document_paths tests
