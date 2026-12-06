@@ -13,6 +13,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import glob
 import logging
 import time
 from collections.abc import Sequence
@@ -58,19 +59,28 @@ def _resolve_document_paths(documents: list[str], config: Config) -> list[str]:
 
 
 def _collect_pdf_paths(paths: list[str]) -> list[str]:
-    """Filter to only PDF files and expand globs (``**/*.pdf``)."""
+    """Filter to only PDF files and expand globs (``*.pdf``, ``**/*.pdf``).
+
+    Glob patterns are recognised via ``glob.has_magic`` and MUST be checked
+    before the suffix test: ``Path("./data/*.pdf").suffix`` is ``".pdf"``,
+    so an unchecked pattern would be treated as a literal (non-existent)
+    file and silently fail.
+    """
     pdfs: list[str] = []
     for p in paths:
-        resolved = Path(p).resolve()
-        if resolved.suffix.lower() == ".pdf":
-            pdfs.append(str(resolved))
-        elif resolved.is_dir():
-            pdfs.extend(str(f) for f in sorted(resolved.rglob("*.pdf")) if f.is_file())
+        if glob.has_magic(p):
+            # Glob pattern (e.g. "./data/*.pdf"): expand relative to CWD
+            # (or as-is when absolute).
+            for match in sorted(glob.glob(p, recursive=True)):
+                m = Path(match)
+                if m.suffix.lower() == ".pdf" and m.is_file():
+                    pdfs.append(str(m.resolve()))
         else:
-            # Treat as a glob pattern
-            for match in sorted(Path(".").glob(p)):
-                if match.suffix.lower() == ".pdf":
-                    pdfs.append(str(match.resolve()))
+            resolved = Path(p).resolve()
+            if resolved.suffix.lower() == ".pdf":
+                pdfs.append(str(resolved))
+            elif resolved.is_dir():
+                pdfs.extend(str(f) for f in sorted(resolved.rglob("*.pdf")) if f.is_file())
     return sorted(set(pdfs))
 
 
