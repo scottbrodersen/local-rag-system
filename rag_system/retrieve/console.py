@@ -337,6 +337,16 @@ class Console:
 # ----------------------------------------------------------------------
 
 
+def _setup_logging(verbose: bool = False) -> None:
+    """Configure root logging (DEBUG with ``-v``, otherwise INFO)."""
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -346,6 +356,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--config",
         default=None,
         help="Path to config.yaml (default: auto-detect in project root)",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging",
     )
     return parser.parse_args(argv)
 
@@ -365,6 +381,7 @@ def main(argv: Sequence[str] | None = None) -> Console:
         The :class:`Console` (after the session has ended).
     """
     args = parse_args(argv)
+    _setup_logging(args.verbose)
 
     # Load configuration
     config_path = args.config
