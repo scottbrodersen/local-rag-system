@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
+from qdrant_client.models import PayloadSchemaType
 
 from rag_system.ingest.chunking.models import Chunk
 from rag_system.ingest.chunking.text_splitter import TextSplitter
@@ -51,15 +54,20 @@ def _make_chunk(
     *,
     dense: bool = True,
     sparse: bool = True,
+    file_path: str = "doc.pdf",
+    source_type: str = "pdf",
+    source_root: str = "",
 ) -> Chunk:
     """Convenience factory for test chunks."""
-    chunk_id = uuid5(NAMESPACE_URL, f"doc.pdf/1/{idx}")
+    chunk_id = uuid5(NAMESPACE_URL, f"{file_path}/1/{idx}")
     return Chunk(
         id=chunk_id,
         text=f"Document chunk number {idx}",
-        file_path="doc.pdf",
+        file_path=file_path,
         page_number=1,
         chunk_index=idx,
+        source_type=source_type,
+        source_root=source_root,
         dense_vector=[float(idx) * 0.1] * 768 if dense else None,
         sparse_vector={"word": 0.5} if sparse else None,
     )
@@ -406,6 +414,321 @@ class TestPayloadSchema:
         assert payload["page_number"] == 1
         assert payload["chunk_index"] == 0
         assert "Document chunk number" in payload["text"]
+
+
+class TestSourceFieldsPayload:
+    """``source_type`` / ``source_root`` round-trip through the payload."""
+
+    def test_payload_defaults_for_pdf(self, store):
+        """A chunk without the fields set stores the pdf/empty defaults."""
+        store.create_or_load_collection()
+        store.upsert_chunks([_make_chunk(0)])
+
+        records, _ = store._client.scroll(
+            collection_name=store._collection_name,
+            limit=1,
+        )
+        payload = records[0].payload
+        assert payload["source_type"] == "pdf"
+        assert payload["source_root"] == ""
+
+    def test_payload_carries_html_source_fields(self, store):
+        """A chunk with html source fields stores them."""
+        store.create_or_load_collection()
+        chunk = _make_chunk(
+            0,
+            file_path="/abs/site_1/page.html",
+            source_type="html",
+            source_root="/abs/site_1",
+        )
+        store.upsert_chunks([chunk])
+
+        records, _ = store._client.scroll(
+            collection_name=store._collection_name,
+            limit=1,
+        )
+        payload = records[0].payload
+        assert payload["source_type"] == "html"
+        assert payload["source_root"] == "/abs/site_1"
+
+
+class TestPayloadSchemaIndexes:
+    def test_payload_schema_includes_source_fields(self):
+        """The schema declares both new fields as keyword indexes."""
+        assert QdrantStore._PAYLOAD_SCHEMA["source_type"] == (
+            PayloadSchemaType.KEYWORD
+        )
+        assert QdrantStore._PAYLOAD_SCHEMA["source_root"] == (
+            PayloadSchemaType.KEYWORD
+        )
+
+    def test_fresh_collection_creates_indexes_for_source_fields(
+        self, store, monkeypatch
+    ):
+        """Fresh creation indexes every _PAYLOAD_SCHEMA field, incl. the new ones."""
+        calls: list[str] = []
+        real_create = store._client.create_payload_index
+
+        def spy(**kwargs):
+            calls.append(kwargs["field_name"])
+            real_create(**kwargs)
+
+        monkeypatch.setattr(
+            store._client, "create_payload_index", spy, raising=False
+        )
+        store.create_or_load_collection()
+
+        assert "source_type" in calls
+        assert "source_root" in calls
+
+
+class TestMigratePayloadIndexes:
+    """Best-effort migration when reusing a pre-existing collection."""
+
+    @staticmethod
+    def _fake_info(payload_schema: dict) -> SimpleNamespace:
+        """Only ``payload_schema`` is accessed by the migration."""
+        return SimpleNamespace(payload_schema=payload_schema)
+
+    def test_missing_fields_get_indexes_created(self, store, monkeypatch, caplog):
+        store.create_or_load_collection()
+        monkeypatch.setattr(
+            store._client,
+            "get_collection",
+            lambda name, *a, **kw: self._fake_info({"file_path": object()}),
+            raising=False,
+        )
+        created: list[str] = []
+        monkeypatch.setattr(
+            store._client,
+            "create_payload_index",
+            lambda **kw: created.append(kw["field_name"]) or None,
+            raising=False,
+        )
+
+        store.create_or_load_collection()
+
+        assert sorted(created) == ["source_root", "source_type"]
+
+    def test_no_migration_when_both_present(self, store, monkeypatch):
+        store.create_or_load_collection()
+        monkeypatch.setattr(
+            store._client,
+            "get_collection",
+            lambda name, *a, **kw: self._fake_info(
+                {"source_type": object(), "source_root": object()}
+            ),
+            raising=False,
+        )
+        monkeypatched = False
+
+        def fail(**kwargs):
+            nonlocal monkeypatched
+            monkeypatched = True
+
+        monkeypatch.setattr(
+            store._client, "create_payload_index", fail, raising=False
+        )
+
+        store.create_or_load_collection()
+        assert not monkeypatched
+
+    def test_only_creates_indexes_for_fields_that_are_missing(
+        self, store, monkeypatch
+    ):
+        store.create_or_load_collection()
+        monkeypatch.setattr(
+            store._client,
+            "get_collection",
+            lambda name, *a, **kw: self._fake_info({"source_type": object()}),
+            raising=False,
+        )
+        created: list[str] = []
+        monkeypatch.setattr(
+            store._client,
+            "create_payload_index",
+            lambda **kw: created.append(kw["field_name"]) or None,
+            raising=False,
+        )
+
+        store.create_or_load_collection()
+
+        assert created == ["source_root"]
+
+    def test_index_creation_failure_is_swallowed(self, store, monkeypatch, caplog):
+        """A failure creating an index is WARNING and non-fatal."""
+        store.create_or_load_collection()
+        monkeypatch.setattr(
+            store._client,
+            "get_collection",
+            lambda name, *a, **kw: self._fake_info({}),
+            raising=False,
+        )
+
+        def raise_on_create(**kwargs):
+            raise RuntimeError("index creation failed")
+
+        monkeypatch.setattr(
+            store._client, "create_payload_index", raise_on_create, raising=False
+        )
+        with caplog.at_level(logging.WARNING, logger="rag_system.ingest.storage.qdrant_store"):
+            store.create_or_load_collection()  # must not raise
+
+        assert "index creation failed" in caplog.text
+
+    def test_get_collection_failure_is_swallowed(self, store, monkeypatch, caplog):
+        """A failure reading collection info is WARNING and non-fatal."""
+        store.create_or_load_collection()
+
+        def raise_on_get(name, *a, **kw):
+            raise RuntimeError("get collection failed")
+
+        monkeypatch.setattr(
+            store._client, "get_collection", raise_on_get, raising=False
+        )
+        monkeypatched = False
+
+        def spy_create(**kwargs):
+            nonlocal monkeypatched
+            monkeypatched = True
+
+        monkeypatch.setattr(
+            store._client, "create_payload_index", spy_create, raising=False
+        )
+        with caplog.at_level(logging.WARNING, logger="rag_system.ingest.storage.qdrant_store"):
+            store.create_or_load_collection()  # must not raise
+
+        assert not monkeypatched
+        assert "get collection failed" in caplog.text
+
+
+class TestDeleteBySourceRoot:
+    def test_delete_by_source_root_leaves_other_roots(self, store):
+        """Delete all chunks of one root; other roots' chunks survive."""
+        store.create_or_load_collection()
+        chunks = [
+            _make_chunk(0, file_path="/abs/site_1/a.html", source_type="html",
+                       source_root="/abs/site_1"),
+            _make_chunk(1, file_path="/abs/site_1/b.html", source_type="html",
+                       source_root="/abs/site_1"),
+            _make_chunk(0, file_path="/abs/site_2/a.html", source_type="html",
+                       source_root="/abs/site_2"),
+            _make_chunk(0, file_path="doc.pdf"),  # PDF: source_root ""
+        ]
+        store.upsert_chunks(chunks)
+        assert store.count() == 4
+
+        deleted = store.delete_chunks_by_source_root("/abs/site_1")
+        assert deleted == 2
+        assert store.count() == 2
+
+        records, _ = store._client.scroll(
+            collection_name=store._collection_name, limit=10
+        )
+        remaining = {r.payload["source_root"] for r in records}
+        assert remaining == {"/abs/site_2", ""}
+
+    def test_delete_by_source_root_excludes_file_paths(self, store):
+        """``exclude_file_paths`` keeps the named files' chunks — the
+        post-set orphan sweep: the set's own files were handled per
+        file, so only renamed/removed files' chunks are swept."""
+        store.create_or_load_collection()
+        chunks = [
+            _make_chunk(0, file_path="/abs/site_1/a.html", source_type="html",
+                       source_root="/abs/site_1"),
+            _make_chunk(1, file_path="/abs/site_1/b.html", source_type="html",
+                       source_root="/abs/site_1"),
+            _make_chunk(0, file_path="/abs/site_1/removed.html",
+                       source_type="html", source_root="/abs/site_1"),
+            _make_chunk(0, file_path="/abs/site_2/a.html", source_type="html",
+                       source_root="/abs/site_2"),
+        ]
+        store.upsert_chunks(chunks)
+        assert store.count() == 4
+
+        deleted = store.delete_chunks_by_source_root(
+            "/abs/site_1",
+            exclude_file_paths=["/abs/site_1/a.html", "/abs/site_1/b.html"],
+        )
+        # Only the renamed/removed file's chunk is swept.
+        assert deleted == 1
+        assert store.count() == 3
+
+        records, _ = store._client.scroll(
+            collection_name=store._collection_name, limit=10
+        )
+        remaining = {r.payload["file_path"] for r in records}
+        assert remaining == {
+            "/abs/site_1/a.html",
+            "/abs/site_1/b.html",
+            "/abs/site_2/a.html",
+        }
+
+    def test_delete_by_source_root_empty_exclude_list_deletes_all(self, store):
+        """An empty ``exclude_file_paths`` list behaves like no exclusion."""
+        store.create_or_load_collection()
+        store.upsert_chunks(
+            [
+                _make_chunk(0, file_path="/abs/site_1/a.html", source_type="html",
+                            source_root="/abs/site_1"),
+                _make_chunk(1, file_path="/abs/site_1/b.html", source_type="html",
+                            source_root="/abs/site_1"),
+            ]
+        )
+
+        deleted = store.delete_chunks_by_source_root(
+            "/abs/site_1", exclude_file_paths=[]
+        )
+        assert deleted == 2
+        assert store.count() == 0
+
+    def test_delete_by_source_root_no_match(self, store):
+        """Deleting a root with no matching chunks returns 0."""
+        store.create_or_load_collection()
+        store.upsert_chunks(
+            [_make_chunk(0, source_type="html", source_root="/abs/site_1")]
+        )
+        deleted = store.delete_chunks_by_source_root("/abs/other")
+        assert deleted == 0
+        assert store.count() == 1
+
+    def test_delete_by_source_root_empty_string_deletes_nothing(self, store):
+        """An empty source_root must not delete: PDF chunks store ''."""
+        store.create_or_load_collection()
+        store.upsert_chunks(
+            [
+                _make_chunk(0, file_path="doc.pdf"),  # source_root ""
+                _make_chunk(1, source_type="html",
+                            source_root="/abs/site_1"),
+            ]
+        )
+        assert store.count() == 2
+
+        deleted = store.delete_chunks_by_source_root("")
+        assert deleted == 0
+        assert store.count() == 2  # PDF chunks (and everything else) survive
+
+    def test_delete_by_source_root_concurrent_writes_never_negative(
+        self, store, monkeypatch
+    ):
+        """Concurrent upserts between the two counts must not yield a
+        negative deleted count — the delta is clamped to 0."""
+        store.create_or_load_collection()
+        chunks = [
+            _make_chunk(i, source_type="html", source_root="/abs/site_1")
+            for i in range(3)
+        ]
+        store.upsert_chunks(chunks)
+
+        # Simulate concurrent upserts landing in the window: the
+        # collection total jumps from 3 to 9 around our delete.
+        counts = iter([3, 9])
+        monkeypatch.setattr(store, "count", lambda: next(counts))
+
+        deleted = store.delete_chunks_by_source_root("/abs/site_1")
+        assert deleted == 0
+        # The set's chunks were still actually deleted.
+        assert store._client.count(store._collection_name).count == 0
 
 
 class TestSparseIdMapping:

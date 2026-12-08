@@ -9,20 +9,20 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from qdrant_client import QdrantClient, models
+from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
     PayloadSchemaType,
-    SparseVector,
     PointStruct,
     QueryResponse,
-    VectorParams,
-    SparseVectorParams,
     SparseIndexParams,
+    SparseVector,
+    SparseVectorParams,
+    VectorParams,
 )
 
 from rag_system.ingest.chunking.models import Chunk
@@ -92,6 +92,8 @@ class QdrantStore:
         "page_number": PayloadSchemaType.INTEGER,
         "chunk_index": PayloadSchemaType.INTEGER,
         "text": PayloadSchemaType.TEXT,
+        "source_type": PayloadSchemaType.KEYWORD,
+        "source_root": PayloadSchemaType.KEYWORD,
     }
 
     def __init__(
@@ -130,7 +132,10 @@ class QdrantStore:
         it is configured.
         """
         if self._client.collection_exists(self._collection_name):
-            logger.info("Collection '%s' already exists — reusing", self._collection_name)
+            logger.info(
+                "Collection '%s' already exists — reusing", self._collection_name
+            )
+            self._migrate_payload_indexes()
             return
 
         logger.info(
@@ -174,6 +179,70 @@ class QdrantStore:
                 )
 
         logger.info("Collection '%s' created successfully", self._collection_name)
+
+    def _migrate_payload_indexes(self) -> None:
+        """Best-effort migration of an existing collection.
+
+        Ensures the ``source_type`` and ``source_root`` keyword indexes
+        (added for HTML ingestion) exist on collections that predate
+        them.  The payload index schema is read from the top-level
+        ``CollectionInfo.payload_schema`` attribute — in qdrant-client
+        1.20 it is *not* under ``.config``, which has no such attribute.
+
+        Only the two new fields are checked; pre-existing indexes are
+        left untouched.  Payload *values* are stored regardless of
+        indexes (local Qdrant payload indexes are advisory), so any
+        failure here is logged at WARNING and is non-fatal.
+        """
+        try:
+            info = self._client.get_collection(self._collection_name)
+            existing = info.payload_schema or {}
+        except Exception as exc:  # noqa: BLE001 — intentional catch-all: migration is best-effort and non-fatal
+            logger.warning(
+                "Payload index migration for '%s' skipped — could not read"
+                " collection info: %s",
+                self._collection_name,
+                exc,
+            )
+            return
+
+        missing = [
+            name
+            for name in ("source_type", "source_root")
+            if name not in existing
+        ]
+        if not missing:
+            return
+
+        created = []
+        for name in missing:
+            try:
+                # Suppress the "payload indexes have no effect in local
+                # Qdrant" warning, as in create_or_load_collection
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    self._client.create_payload_index(
+                        collection_name=self._collection_name,
+                        field_name=name,
+                        field_schema=PayloadSchemaType.KEYWORD,
+                    )
+                created.append(name)
+            except Exception as exc:  # noqa: BLE001 — intentional catch-all: local Qdrant payload indexes are advisory
+                logger.warning(
+                    "Failed to create payload index '%s' on existing"
+                    " collection '%s' (non-fatal — payload values are"
+                    " still stored): %s",
+                    name,
+                    self._collection_name,
+                    exc,
+                )
+        if created:
+            logger.info(
+                "Added missing payload index(es) %s to existing collection"
+                " '%s'",
+                created,
+                self._collection_name,
+            )
 
     # ------------------------------------------------------------------
     # Upsert chunks
@@ -292,7 +361,12 @@ class QdrantStore:
         # concurrent writer between them can skew it.  Clamp to 0 so the
         # reported count is never negative.
         deleted = max(0, (before or 0) - (after or 0))
-        logger.info("Deleted %d of %d point(s) from '%s'", deleted, len(chunk_ids), self._collection_name)
+        logger.info(
+            "Deleted %d of %d point(s) from '%s'",
+            deleted,
+            len(chunk_ids),
+            self._collection_name,
+        )
         return deleted
 
     # ------------------------------------------------------------------
@@ -309,7 +383,11 @@ class QdrantStore:
         if isinstance(vectors, dict):
             dense_params = vectors.get("dense", {})
             vector_size = dense_params.size if hasattr(dense_params, "size") else None
-            distance = dense_params.distance.name if hasattr(dense_params, "distance") else None
+            distance = (
+                dense_params.distance.name
+                if hasattr(dense_params, "distance")
+                else None
+            )
         elif vectors is not None:
             vector_size = vectors.size
             distance = vectors.distance.name
@@ -326,9 +404,7 @@ class QdrantStore:
             "distance": distance,
         }
 
-    def query_dense(
-        self, vector: Sequence[float], limit: int = 10
-    ) -> QueryResponse:
+    def query_dense(self, vector: Sequence[float], limit: int = 10) -> QueryResponse:
         """Run a dense vector search over the collection.
 
         Args:
@@ -351,9 +427,7 @@ class QdrantStore:
             limit=limit,
         )
 
-    def query_sparse(
-        self, vector: SparseVector, limit: int = 10
-    ) -> QueryResponse:
+    def query_sparse(self, vector: SparseVector, limit: int = 10) -> QueryResponse:
         """Run a sparse (keyword) vector search over the collection.
 
         Args:
@@ -407,7 +481,7 @@ class QdrantStore:
         int
             Actual number of points deleted.
         """
-        from qdrant_client.models import FieldCondition, MatchValue, Filter
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         before = self.count()
 
@@ -433,6 +507,83 @@ class QdrantStore:
         logger.info("Deleted %d chunk(s) for file '%s'", deleted, file_path)
         return deleted
 
+    def delete_chunks_by_source_root(
+        self, source_root: str, exclude_file_paths: Sequence[str] | None = None
+    ) -> int:
+        """Delete all chunks belonging to an HTML source set.
+
+        The set identity is the resolved folder stored in the
+        ``source_root`` payload field (see the HTML ingestion plan,
+        Task 8).  Deleting by ``source_root`` also removes chunks of
+        renamed or removed files, which per-file ``file_path``
+        deletion cannot see.
+
+        Parameters
+        ----------
+        source_root :
+            The resolved folder whose chunks should be removed.
+        exclude_file_paths :
+            File paths whose chunks must be kept: the filter matches
+            ``source_root`` but skips these files (``must_not``).
+            Used for the post-set orphan sweep — the set's own files
+            have already been handled per file (deleted then upserted,
+            or kept intact because they failed), so the sweep may only
+            remove chunks of files that are no longer in the set.
+
+        Returns
+        -------
+        int
+            Actual number of points deleted.
+        """
+        # Guard: PDF chunks store ``source_root: ""``, so an empty
+        # match would wipe every PDF chunk.  Never delete on "".
+        if not source_root:
+            logger.warning(
+                "Refusing to delete by empty source_root (would match all"
+                " PDF chunks)"
+            )
+            return 0
+
+        from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+
+        before = self.count()
+
+        must_not = (
+            [
+                FieldCondition(
+                    key="file_path",
+                    match=MatchAny(any=list(exclude_file_paths)),
+                )
+            ]
+            if exclude_file_paths
+            else []
+        )
+
+        deletion_filter = Filter(
+            must=[
+                FieldCondition(
+                    key="source_root",
+                    match=MatchValue(value=source_root),
+                )
+            ],
+            must_not=must_not,
+        )
+
+        self._client.delete(
+            collection_name=self._collection_name,
+            points_selector=deletion_filter,
+        )
+
+        after = self.count()
+        # The delta is an inference from two separate counts, so a
+        # concurrent writer between them can skew it.  Clamp to 0 so the
+        # reported count is never negative.
+        deleted = max(0, (before or 0) - (after or 0))
+        logger.info(
+            "Deleted %d chunk(s) for source root '%s'", deleted, source_root
+        )
+        return deleted
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -446,6 +597,8 @@ class QdrantStore:
             "page_number": chunk.page_number,
             "chunk_index": chunk.chunk_index,
             "text": chunk.text,
+            "source_type": chunk.source_type,
+            "source_root": chunk.source_root,
         }
 
     @staticmethod

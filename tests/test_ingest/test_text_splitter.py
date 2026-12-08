@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from rag_system.ingest.chunking.models import Chunk, PageChunk
@@ -324,6 +326,72 @@ class TestTextSplitter:
         assert len(chunks) >= 2
 
 
+class TestSourceTypePropagation:
+    """source_type / source_root propagate from PageChunk to Chunk."""
+
+    @pytest.fixture
+    def html_page(self):
+        return PageChunk(
+            file_path="/abs/site_1/page.html",
+            page_number=1,
+            text="# Title\n\nSome body text that is long enough to split into "
+            "multiple chunks when the chunk size is small.",
+            headings=["Title"],
+            source_type="html",
+            source_root="/abs/site_1",
+        )
+
+    @pytest.fixture
+    def pdf_page(self):
+        return PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text="This is a paragraph of text that is long enough to be "
+            "split into multiple chunks when the chunk size is small.",
+            headings=[],
+        )
+
+    def test_defaults(self, pdf_page):
+        assert pdf_page.source_type == "pdf"
+        assert pdf_page.source_root == ""
+
+    def test_split_propagates_source_fields(self, html_page):
+        cfg = SplitterConfig(chunk_size=100, overlap=0)
+        chunks = TextSplitter(cfg).split([html_page])
+
+        assert len(chunks) >= 1
+        for c in chunks:
+            assert c.source_type == "html"
+            assert c.source_root == "/abs/site_1"
+
+    def test_split_single_page_propagates_source_fields(self, html_page):
+        cfg = SplitterConfig(chunk_size=100, overlap=0)
+        chunks = TextSplitter(cfg).split_single_page(html_page)
+
+        assert len(chunks) >= 1
+        for c in chunks:
+            assert c.source_type == "html"
+            assert c.source_root == "/abs/site_1"
+
+    def test_page_without_fields_yields_pdf_defaults(self, pdf_page):
+        cfg = SplitterConfig(chunk_size=100, overlap=0)
+        chunks = TextSplitter(cfg).split([pdf_page])
+
+        assert len(chunks) >= 1
+        for c in chunks:
+            assert c.source_type == "pdf"
+            assert c.source_root == ""
+
+    def test_split_single_page_defaults(self, pdf_page):
+        cfg = SplitterConfig(chunk_size=100, overlap=0)
+        chunks = TextSplitter(cfg).split_single_page(pdf_page)
+
+        assert len(chunks) >= 1
+        for c in chunks:
+            assert c.source_type == "pdf"
+            assert c.source_root == ""
+
+
 class TestHeadingAwareOverlap:
     """heading_aware overlap policy: mid-section boundaries only.
 
@@ -369,7 +437,7 @@ class TestHeadingAwareOverlap:
             assert c.text.startswith(f"Section {i + 1}"), (
                 f"Chunk {i} should start at its heading, got {c.text[:40]!r}"
             )
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in itertools.pairwise(chunks):
             assert not cur.text.startswith(prev.text[-cfg.overlap :]), (
                 f"Heading-boundary chunk must not overlap, but starts with "
                 f"{cur.text[:30]!r}"
@@ -390,7 +458,7 @@ class TestHeadingAwareOverlap:
             assert c.text.startswith(f"Section {i + 1}"), (
                 f"Chunk {i} should start at its heading, got {c.text[:40]!r}"
             )
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in itertools.pairwise(chunks):
             assert not cur.text.startswith(prev.text[-cfg.overlap :]), (
                 f"Heading-boundary chunk must not overlap, but starts with "
                 f"{cur.text[:30]!r}"
@@ -413,7 +481,7 @@ class TestHeadingAwareOverlap:
 
         assert len(chunks) >= 3
         assert chunks[0].text.startswith("Section 1")
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in itertools.pairwise(chunks):
             expected = prev.text[-cfg.overlap :]
             assert cur.text.startswith(expected), (
                 f"Sub-chunk should start with previous tail {expected!r}"
@@ -444,7 +512,7 @@ class TestHeadingAwareOverlap:
         # The first sub-chunk starts at the heading (no overlap); the rest
         # are mid-section splits and carry the previous sub-chunk's tail.
         assert chunks[0].text.startswith("Section 1")
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in itertools.pairwise(chunks):
             expected = prev.text[-cfg.overlap :]
             assert cur.text.startswith(expected), (
                 f"Sub-chunk should start with previous tail {expected!r}, "
@@ -481,7 +549,7 @@ class TestHeadingAwareOverlap:
         assert len(sub) >= 2
         assert sub[0].text.startswith("Section 2"), f"got {sub[0].text[:40]!r}"
         assert not sub[0].text.startswith(chunks[0].text[-cfg.overlap :])
-        for prev, cur in zip(sub, sub[1:]):
+        for prev, cur in itertools.pairwise(sub):
             assert cur.text.startswith(prev.text[-cfg.overlap :]), (
                 f"Sub-chunk should start with previous tail, "
                 f"but starts with {cur.text[:30]!r}"
@@ -518,7 +586,7 @@ class TestHeadingAwareOverlap:
         assert p1 and p2
 
         # Page 1: mid-section sub-chunks still overlap within the page...
-        for prev, cur in zip(p1, p1[1:]):
+        for prev, cur in itertools.pairwise(p1):
             assert cur.text.startswith(prev.text[-cfg.overlap :])
         # ...but page 2's first chunk starts at its heading: no
         # cross-page overlap.
@@ -567,7 +635,7 @@ class TestHeadingAwareOverlap:
         chunks = splitter.split_single_page(page)
 
         assert len(chunks) >= 3
-        for prev, cur in zip(chunks, chunks[1:]):
+        for prev, cur in itertools.pairwise(chunks):
             # Arbitrary non-zero tail; sections use unique tokens, so a match
             # would only be possible if overlap prepending happened.
             assert not cur.text.startswith(prev.text[-30:])
@@ -593,6 +661,14 @@ class TestStrategySplit:
         assert result.no_overlap == []
 
 
+def _pairs(*headings: str) -> list[tuple[str, str]]:
+    """Build ``(heading, normalized_heading)`` pairs, mirroring what
+    ``HeadingAwareStrategy.split_text`` precomputes once per call."""
+    return [
+        (h, HeadingAwareStrategy._normalize_markdown_line(h)) for h in headings if h
+    ]
+
+
 class TestIsHeadingLine:
     """Tests for ``HeadingAwareStrategy._is_heading_line``.
 
@@ -601,40 +677,51 @@ class TestIsHeadingLine:
     """
 
     def test_blank_line_is_never_a_heading(self):
-        assert HeadingAwareStrategy._is_heading_line("", ["Chapter 1"]) is False
-        assert HeadingAwareStrategy._is_heading_line("   ", ["Chapter 1"]) is False
+        assert (
+            HeadingAwareStrategy._is_heading_line("", _pairs("Chapter 1")) is False
+        )
+        assert (
+            HeadingAwareStrategy._is_heading_line("   ", _pairs("Chapter 1")) is False
+        )
 
     def test_empty_known_heading_does_not_match_everything(self):
-        # ``""`` in known_headings must not turn every
-        # non-blank line into a heading.
+        # An empty pair must not turn every non-blank line into a
+        # heading; the method keeps an ``if h`` guard so empty pairs from
+        # direct callers are inert too.
         assert (
-            HeadingAwareStrategy._is_heading_line("This is ordinary body text.", [""])
+            HeadingAwareStrategy._is_heading_line(
+                "This is ordinary body text.", [("", "")]
+            )
             is False
         )
         assert (
             HeadingAwareStrategy._is_heading_line(
-                "Another regular line of content.", ["", "Chapter 1"]
+                "Another regular line of content.", _pairs("", "Chapter 1")
             )
             is False
         )
 
     def test_whitespace_only_known_heading_does_not_match(self):
-        # ``"   "`` is truthy and passes the empty guard, but a stripped
-        # line can never start with leading spaces.
-        assert HeadingAwareStrategy._is_heading_line("Ordinary line.", ["   "]) is False
+        # ``"   "`` survives the precompute (it is truthy), but a
+        # stripped line can never start with leading spaces and its
+        # normalized form is empty, so it matches nothing.
+        assert (
+            HeadingAwareStrategy._is_heading_line("Ordinary line.", _pairs("   "))
+            is False
+        )
 
     def test_known_heading_prefix_still_matches(self):
         heading = "A much longer heading text that exceeds forty characters"
         assert len(heading) > 40  # exercise the 40-char prefix path
         assert (
             HeadingAwareStrategy._is_heading_line(
-                heading + " and more words", [heading]
+                heading + " and more words", _pairs(heading)
             )
             is True
         )
         assert (
             HeadingAwareStrategy._is_heading_line(
-                "Chapter 1: Introduction continues here", ["Chapter 1"]
+                "Chapter 1: Introduction continues here", _pairs("Chapter 1")
             )
             is True
         )
@@ -652,9 +739,42 @@ class TestIsHeadingLine:
     def test_ordinary_line_not_a_heading(self):
         assert (
             HeadingAwareStrategy._is_heading_line(
-                "Just a plain sentence in the body.", ["Chapter 1"]
+                "Just a plain sentence in the body.", _pairs("Chapter 1")
             )
             is False
+        )
+
+    def test_atx_line_matches_known_heading_with_underscores(self):
+        # Regression: rule 2 normalized the *line* (dropping ``_``) but
+        # compared against the raw known heading, so ``# snake_case part``
+        # did not match ``snake_case part`` and the section break was
+        # lost.  Both sides must be normalized the same way.
+        assert (
+            HeadingAwareStrategy._is_heading_line(
+                "# snake_case part", _pairs("snake_case part")
+            )
+            is True
+        )
+        assert (
+            HeadingAwareStrategy._is_heading_line(
+                "## multi_word *emphasized* title",
+                _pairs("multi_word emphasized title"),
+            )
+            is True
+        )
+
+    def test_atx_heading_text_starting_with_hash_matches(self):
+        # Regression: the old normalizer stripped the leading ``#`` run
+        # with ``^#{1,6}\s*``, which on the *line* ``# #hashtag`` left
+        # ``#hashtag`` while the known heading ``#hashtag`` normalized to
+        # ``hashtag`` — the two sides mismatched and the section boundary
+        # was lost.  The marker is now stripped only when followed by
+        # whitespace, so both sides normalize to ``#hashtag``.
+        assert (
+            HeadingAwareStrategy._is_heading_line(
+                "# #hashtag", _pairs("#hashtag")
+            )
+            is True
         )
 
     def test_empty_heading_does_not_fragment_sections(self):
@@ -664,9 +784,209 @@ class TestIsHeadingLine:
         text = (
             "First line of the body.\nSecond line of the body.\nThird line of the body."
         )
-        sections = strat._build_sections(text, ["", "Chapter 1"], SplitterConfig())
+        sections = strat._build_sections(
+            text, _pairs("", "Chapter 1"), SplitterConfig()
+        )
         assert len(sections) == 1
         assert sections[0][1].count("\n") == 2
+
+    def test_hash_heading_starts_its_section(self):
+        # Regression: ``# #hashtag`` (an ATX line whose *text* starts
+        # with ``#``) must start a new section; with the old normalizer
+        # the boundary was lost and the heading stayed body text.
+        strat = HeadingAwareStrategy()
+        text = "Preamble.\n\n# #hashtag\n\nBody text."
+        sections = strat._build_sections(text, _pairs("#hashtag"), SplitterConfig())
+        assert sections == [
+            ("", "Preamble.\n"),
+            ("# #hashtag", "\nBody text."),
+        ]
+
+
+class TestNormalizeMarkdownLine:
+    """Tests for ``HeadingAwareStrategy._normalize_markdown_line``."""
+
+    def test_strips_atx_marker(self):
+        assert HeadingAwareStrategy._normalize_markdown_line("# Title") == "Title"
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line("###### Deep Heading")
+            == "Deep Heading"
+        )
+
+    def test_atx_marker_only_stripped_when_followed_by_whitespace(self):
+        """The leading ``#`` run is stripped only when followed by
+        whitespace: ``# #hashtag`` normalizes to ``#hashtag`` (the text
+        keeps its ``#``) and a literal ``#hashtag`` is left untouched —
+        so both sides of a rule-2 comparison normalize identically."""
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line("# #hashtag") == "#hashtag"
+        )
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line("#hashtag") == "#hashtag"
+        )
+
+    def test_rewrites_links_to_text(self):
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line(
+                "## Chapter *One*: [Links](/x)"
+            )
+            == "Chapter One: Links"
+        )
+
+    def test_drops_emphasis_markers(self):
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line(
+                "### Emphasis _here_ and **bold**"
+            )
+            == "Emphasis here and bold"
+        )
+
+    def test_collapses_whitespace(self):
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line("#   Spaced    Out\t")
+            == "Spaced Out"
+        )
+
+    def test_non_heading_line_only_rewritten(self):
+        # No ATX marker to strip; only link/emphasis rewriting applies.
+        assert (
+            HeadingAwareStrategy._normalize_markdown_line("See [docs](/d) *now*")
+            == "See docs now"
+        )
+
+
+class TestAtxHeadingRecognition:
+    """Markdown (ATX) heading recognition for HTML-derived Markdown.
+
+    HTML chunks contain ATX lines (``# Chapter 1``) whose ``#`` prefix
+    breaks the plain prefix match, and rendered inline markup (``##
+    Chapter *One*: [Links](/x)``) while the processor's known heading is
+    the plain text ``Chapter One: Links``.  ATX lines only count when
+    they match a processor-provided known heading, so a literal
+    ``# comment`` line in PDF body text is not misdetected.
+    """
+
+    def test_atx_sections_split_at_boundaries(self):
+        """Markdown text with ATX lines and matching known headings splits
+        at those boundaries; each emitted chunk begins with the heading line."""
+        b1 = " ".join(f"a_{i}" for i in range(30))
+        b2 = " ".join(f"b_{i}" for i in range(30))
+        page = PageChunk(
+            file_path="/abs/site_1/page.html",
+            page_number=1,
+            text=f"# Introduction\n\n{b1}\n\n## Details\n\n{b2}",
+            headings=["Introduction", "Details"],
+            source_type="html",
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=0, max_chunk_size=500
+        )
+        chunks = TextSplitter(cfg).split([page])
+
+        assert len(chunks) == 2, f"expected 2 section chunks, got {len(chunks)}"
+        assert chunks[0].text.startswith("# Introduction"), (
+            f"Chunk 0 should start at its ATX heading, got {chunks[0].text[:40]!r}"
+        )
+        assert chunks[1].text.startswith("## Details"), (
+            f"Chunk 1 should start at its ATX heading, got {chunks[1].text[:40]!r}"
+        )
+
+    def test_atx_heading_with_underscore_splits_section(self):
+        """Behavioural regression: an HTML heading whose text contains an
+        underscore (``## snake_case part``) must still act as a section
+        boundary once both the line and the known heading are normalized."""
+        b1 = " ".join(f"x{i}" for i in range(20))
+        b2 = " ".join(f"y{i}" for i in range(20))
+        page = PageChunk(
+            file_path="/abs/site_1/page.html",
+            page_number=1,
+            text=f"# Introduction\n\n{b1}\n\n## snake_case part\n\n{b2}",
+            headings=["Introduction", "snake_case part"],
+            source_type="html",
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=0, max_chunk_size=500
+        )
+        chunks = TextSplitter(cfg).split([page])
+        assert len(chunks) == 2, f"expected 2 section chunks, got {len(chunks)}"
+        assert chunks[1].text.startswith("## snake_case part"), (
+            f"Chunk 1 should start at the underscored heading, "
+            f"got {chunks[1].text[:40]!r}"
+        )
+
+    def test_unlisted_atx_line_is_not_a_boundary(self):
+        """An ATX line with no matching known heading stays body text."""
+        assert (
+            HeadingAwareStrategy._is_heading_line("# Unlisted Heading", []) is False
+        )
+        assert (
+            HeadingAwareStrategy._is_heading_line(
+                "# Title", _pairs("Different")
+            )
+            is False
+        )
+        page = PageChunk(
+            file_path="/abs/site_1/page.html",
+            page_number=1,
+            text="Body one.\n\n# Unlisted Heading\n\nBody two.",
+            headings=["Other Heading"],
+            source_type="html",
+        )
+        cfg = SplitterConfig(strategy="heading_aware", chunk_size=500, overlap=0)
+        chunks = TextSplitter(cfg).split([page])
+
+        # Single section: the ATX line is body text, not a boundary.
+        assert len(chunks) == 1, f"expected 1 chunk, got {len(chunks)}"
+        assert "# Unlisted Heading" in chunks[0].text
+
+    def test_inline_markup_heading_recognized(self):
+        """Known plain-text heading matches the rendered ATX line after
+        normalization (emphasis markers + link rewriting)."""
+        assert (
+            HeadingAwareStrategy._is_heading_line(
+                "## Chapter *One*: [Links](/x)", _pairs("Chapter One: Links")
+            )
+            is True
+        )
+        b = " ".join(f"c_{i}" for i in range(30))
+        page = PageChunk(
+            file_path="/abs/site_1/one.html",
+            page_number=1,
+            text=f"Preamble text.\n\n## Chapter *One*: [Links](/x)\n\n{b}",
+            headings=["Chapter One: Links"],
+            source_type="html",
+        )
+        cfg = SplitterConfig(
+            strategy="heading_aware", chunk_size=100, overlap=0, max_chunk_size=500
+        )
+        chunks = TextSplitter(cfg).split([page])
+
+        assert len(chunks) == 2, f"expected 2 chunks, got {len(chunks)}"
+        assert chunks[1].text.startswith("## Chapter *One*: [Links](/x)"), (
+            f"Chunk 1 should start at the rendered heading, "
+            f"got {chunks[1].text[:40]!r}"
+        )
+
+    def test_pdf_literal_hash_line_not_a_heading(self):
+        """Regression guard for PDFs: a literal ``# comment`` line with no
+        matching known heading is body text, not a section boundary."""
+        assert HeadingAwareStrategy._is_heading_line("# comment", []) is False
+        page = PageChunk(
+            file_path="/test/doc.pdf",
+            page_number=1,
+            text=(
+                "Body text before.\n"
+                "# comment line from shell output\n"
+                "Body text after."
+            ),
+            headings=[],
+        )
+        cfg = SplitterConfig(strategy="heading_aware", chunk_size=500, overlap=0)
+        chunks = TextSplitter(cfg).split([page])
+
+        # Single chunk: the hash line is body text, PDF behaviour unchanged.
+        assert len(chunks) == 1, f"expected 1 chunk, got {len(chunks)}"
+        assert "# comment line from shell output" in chunks[0].text
 
 
 class TestStrategies:

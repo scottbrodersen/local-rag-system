@@ -21,7 +21,6 @@ from rag_system.retrieve.agent.answer_generator import NO_INFO_MESSAGE, AnswerAg
 from rag_system.retrieve.search.models import SearchResult
 from rag_system.retrieve.search.reranker import LLMReranker
 
-
 # ---------------------------------------------------------------------------
 # Fakes / helpers
 # ---------------------------------------------------------------------------

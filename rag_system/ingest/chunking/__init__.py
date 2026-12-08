@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from rag_system.ingest.chunking.html_processor import HTMLProcessor
 from rag_system.ingest.chunking.models import Chunk, PageChunk
 from rag_system.ingest.chunking.pdf_processor import PDFProcessor
 from rag_system.ingest.chunking.text_splitter import (
-    Chunk,
     FixedSizeStrategy,
     HeadingAwareStrategy,
     SentenceStrategy,
@@ -17,9 +17,10 @@ from rag_system.ingest.chunking.text_splitter import (
 __all__ = [
     "Chunk",
     "FixedSizeStrategy",
+    "HTMLProcessor",
     "HeadingAwareStrategy",
-    "PageChunk",
     "PDFProcessor",
+    "PageChunk",
     "SentenceStrategy",
     "SplitterConfig",
     "StrategySplit",

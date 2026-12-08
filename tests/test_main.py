@@ -12,8 +12,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import main as main_module
-from main import USAGE, COMMANDS, main
+from main import COMMANDS, USAGE, main
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -144,6 +143,7 @@ class TestCliSubprocess:
             text=True,
             cwd=PROJECT_ROOT,
             timeout=120,
+            check=False,
         )
 
     def test_no_args_exits_2_with_usage_on_stderr(self):
