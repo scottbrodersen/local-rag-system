@@ -519,9 +519,11 @@ class TestEmbedderErrorHandling:
         mock_call = MagicMock(side_effect=APIConnectionError(request=MagicMock()))
         embedder.client.embeddings.create = mock_call
 
-        with patch("time.sleep") as mock_sleep:
-            with pytest.raises(RuntimeError, match="Embedding failed") as exc_info:
-                embedder.embed_texts(["test"])
+        with (
+            patch("time.sleep") as mock_sleep,
+            pytest.raises(RuntimeError, match="Embedding failed") as exc_info,
+        ):
+            embedder.embed_texts(["test"])
 
         # All max_retries attempts were made, each followed by a backoff sleep
         # except the last.
@@ -541,9 +543,8 @@ class TestEmbedderErrorHandling:
             side_effect=APIConnectionError(request=MagicMock())
         )
 
-        with patch("time.sleep"):
-            with pytest.raises(Exception) as exc_info:
-                embedder.embed_texts(["test"])
+        with patch("time.sleep"), pytest.raises(Exception) as exc_info:
+            embedder.embed_texts(["test"])
 
         assert not isinstance(exc_info.value, AttributeError)
         assert isinstance(exc_info.value, RuntimeError)
@@ -608,9 +609,11 @@ class TestEmbedderErrorHandling:
         mock_call = MagicMock(side_effect=make_400)
         embedder.client.embeddings.create = mock_call
 
-        with patch("time.sleep") as mock_sleep:
-            with pytest.raises(RuntimeError, match="Embedding failed"):
-                embedder.embed_texts(["hello world"])
+        with (
+            patch("time.sleep") as mock_sleep,
+            pytest.raises(RuntimeError, match="Embedding failed"),
+        ):
+            embedder.embed_texts(["hello world"])
 
         assert mock_call.call_count == 1  # no retry for 4xx
         mock_sleep.assert_not_called()
@@ -670,7 +673,7 @@ class TestRateLimiter:
         ):
             embedder._enforce_rate_limit(["a" * 4000])
 
-        ((ts, tokens),) = embedder._tokens_emitted
+        ((_ts, tokens),) = embedder._tokens_emitted
         assert tokens == 1000  # 4000 // 4 — the old code recorded 4000
 
     def test_window_advances_after_sleep(self):
@@ -748,4 +751,3 @@ class TestRateLimiter:
 
         total_tokens = sum(t for _, t in embedder._tokens_emitted)
         assert total_tokens == 4000  # 16000 chars ÷ 4, per batch
-

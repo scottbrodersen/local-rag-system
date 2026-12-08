@@ -167,7 +167,7 @@ class Console:
                 response = self._agent.answer(question)
                 self._hide_thinking()
                 self._print_answer(response)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - intentional catch-all: keep the REPL session alive on any error
             self._hide_thinking()
             self._handle_error(question, exc)
 
@@ -222,7 +222,7 @@ class Console:
             message = "[Error] Embedding service unavailable — is the embedding server running?"
         else:
             message = f"[Error] {exc}"
-        logger.error("Error answering question %r: %s", question, exc, exc_info=True)
+        logger.error("Error answering question %r: %s", question, exc, exc_info=exc)
         self._print(message)
 
     # ------------------------------------------------------------------

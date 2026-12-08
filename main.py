@@ -3,7 +3,7 @@
 Dispatches to the two workflow entry points based on the first
 argument::
 
-    python main.py ingest [options]     # Part 1: chunk PDFs -> embed -> Qdrant
+    python main.py ingest [options]     # Part 1: chunk PDFs and HTML documents -> embed -> Qdrant
     python main.py retrieve [options]   # Part 2: interactive Q&A console
 
 Every argument after the command name is forwarded verbatim to the
@@ -37,7 +37,7 @@ COMMANDS = ("ingest", "retrieve")
 
 #: One-line description per command, used in the usage text.
 COMMAND_DESCRIPTIONS = {
-    "ingest": "Chunk PDFs and store them in Qdrant",
+    "ingest": "Chunk PDFs and HTML documents and store them in Qdrant",
     "retrieve": "Interactive Q&A console over ingested documents",
 }
 
@@ -47,7 +47,7 @@ usage: main.py <command> [command options]
 RAG system — ingest documents and query them.
 
 commands:
-  ingest      Chunk PDFs and store them in Qdrant
+  ingest      Chunk PDFs and HTML documents and store them in Qdrant
   retrieve    Interactive Q&A console over ingested documents
 
 options:

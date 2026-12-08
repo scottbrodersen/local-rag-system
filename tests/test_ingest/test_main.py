@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -9,7 +10,8 @@ import pytest
 
 from rag_system.config import Config
 from rag_system.ingest.pipeline import (
-    _collect_pdf_paths,
+    _collect_document_paths,
+    _group_html_sets,
     _print_summary,
     _resolve_document_paths,
     parse_args,
@@ -18,19 +20,24 @@ from rag_system.ingest.pipeline import (
 from rag_system.ingest.storage.qdrant_store import SkippedChunk, UpsertResult
 
 # ------------------------------------------------------------------
-# _collect_pdf_paths tests
+# _collect_document_paths tests
 # ------------------------------------------------------------------
 
 
-class TestCollectPdfPaths:
-    """Tests for _collect_pdf_paths helper."""
+class TestCollectDocumentPaths:
+    """Tests for the _collect_document_paths helper.
+
+    The helper returns ``(doc_paths, html_roots)``; tests that only
+    exercise the original PDF semantics unpack and ignore the (empty)
+    ``html_roots``.
+    """
 
     def test_filters_pdf_only(self, tmp_path):
         """Only .pdf files should be returned."""
         (tmp_path / "doc.pdf").write_text("x")
         (tmp_path / "doc.txt").write_text("x")
 
-        pdfs = _collect_pdf_paths([str(tmp_path)])
+        pdfs, _ = _collect_document_paths([str(tmp_path)])
         pdf_names = {Path(p).name for p in pdfs}
         assert "doc.pdf" in pdf_names
         assert "doc.txt" not in pdf_names
@@ -40,7 +47,7 @@ class TestCollectPdfPaths:
         (tmp_path / "b.pdf").write_text("x")
         (tmp_path / "a.pdf").write_text("x")
 
-        pdfs = _collect_pdf_paths([str(tmp_path)])
+        pdfs, _ = _collect_document_paths([str(tmp_path)])
         assert pdfs == sorted(pdfs)
 
     def test_rejects_non_pdf_files(self, tmp_path):
@@ -48,7 +55,7 @@ class TestCollectPdfPaths:
         (tmp_path / "readme.txt").write_text("x")
         (tmp_path / "doc.pdf").write_text("x")
 
-        pdfs = _collect_pdf_paths([str(tmp_path)])
+        pdfs, _ = _collect_document_paths([str(tmp_path)])
         assert len(pdfs) == 1
 
     def test_expands_directory_recursively(self, tmp_path):
@@ -58,7 +65,7 @@ class TestCollectPdfPaths:
         (subdir / "nested.pdf").write_text("x")
         (tmp_path / "root.pdf").write_text("x")
 
-        pdfs = _collect_pdf_paths([str(tmp_path)])
+        pdfs, _ = _collect_document_paths([str(tmp_path)])
         pdf_names = {Path(p).name for p in pdfs}
         assert "root.pdf" in pdf_names
         assert "nested.pdf" in pdf_names
@@ -68,20 +75,20 @@ class TestCollectPdfPaths:
         pdf_file = tmp_path / "direct.pdf"
         pdf_file.write_text("x")
 
-        pdfs = _collect_pdf_paths([str(pdf_file)])
+        pdfs, _ = _collect_document_paths([str(pdf_file)])
         assert len(pdfs) == 1
         assert Path(pdfs[0]).name == "direct.pdf"
 
     def test_handles_empty_list(self):
         """Empty input should return empty list."""
-        pdfs = _collect_pdf_paths([])
+        pdfs, _ = _collect_document_paths([])
         assert pdfs == []
 
     def test_no_duplicate_paths(self, tmp_path):
         """Duplicates should be removed."""
         (tmp_path / "a.pdf").write_text("x")
         pdf = str(tmp_path / "a.pdf")
-        pdfs = _collect_pdf_paths([pdf, pdf])
+        pdfs, _ = _collect_document_paths([pdf, pdf])
         assert len(pdfs) == 1
 
     def test_ignores_non_pdf_files_in_directory(self, tmp_path):
@@ -89,7 +96,7 @@ class TestCollectPdfPaths:
         (tmp_path / "readme.md").write_text("x")
         (tmp_path / "notes.docx").write_text("x")
 
-        pdfs = _collect_pdf_paths([str(tmp_path)])
+        pdfs, _ = _collect_document_paths([str(tmp_path)])
         assert pdfs == []
 
     def test_mixed_inputs_sorted(self, tmp_path):
@@ -99,7 +106,7 @@ class TestCollectPdfPaths:
         (tmp_path / "beta.pdf").write_text("x")
         beta_path = str(tmp_path / "beta.pdf")
 
-        pdfs = _collect_pdf_paths([beta_path, alpha_path])
+        pdfs, _ = _collect_document_paths([beta_path, alpha_path])
         assert pdfs == sorted(pdfs)
 
     def test_expands_glob_pattern(self, tmp_path, monkeypatch):
@@ -109,7 +116,7 @@ class TestCollectPdfPaths:
         (tmp_path / "c.txt").write_text("x")
         monkeypatch.chdir(tmp_path)
 
-        pdfs = _collect_pdf_paths(["*.pdf"])
+        pdfs, _ = _collect_document_paths(["*.pdf"])
         pdf_names = {Path(p).name for p in pdfs}
         assert pdf_names == {"a.pdf", "b.pdf"}
 
@@ -122,7 +129,7 @@ class TestCollectPdfPaths:
         (data / "notes.txt").write_text("x")
         monkeypatch.chdir(tmp_path)
 
-        pdfs = _collect_pdf_paths(["./data/*.pdf"])
+        pdfs, _ = _collect_document_paths(["./data/*.pdf"])
         pdf_names = {Path(p).name for p in pdfs}
         assert pdf_names == {"doc1.pdf", "doc2.pdf"}
 
@@ -134,7 +141,7 @@ class TestCollectPdfPaths:
         (sub / "nested.pdf").write_text("x")
         monkeypatch.chdir(tmp_path)
 
-        pdfs = _collect_pdf_paths(["**/*.pdf"])
+        pdfs, _ = _collect_document_paths(["**/*.pdf"])
         pdf_names = {Path(p).name for p in pdfs}
         assert pdf_names == {"root.pdf", "nested.pdf"}
 
@@ -143,7 +150,203 @@ class TestCollectPdfPaths:
         (tmp_path / "readme.txt").write_text("x")
         monkeypatch.chdir(tmp_path)
 
-        assert _collect_pdf_paths(["*.pdf"]) == []
+        paths, _ = _collect_document_paths(["*.pdf"])
+        assert paths == []
+
+    # ------------------------------------------------------------------
+    # HTML entry handling (Task 7)
+    # ------------------------------------------------------------------
+
+    def test_html_folder_glob_collects_and_maps(self, tmp_path, monkeypatch):
+        """``<folder>/*.html`` collects the folder's HTML files and maps
+        each to the resolved folder (its source-set identity)."""
+        site = tmp_path / "data" / "site_1"
+        site.mkdir(parents=True)
+        (site / "a.html").write_text("x")
+        (site / "b.html").write_text("x")
+        (site / "c.txt").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        paths, html_roots = _collect_document_paths(["./data/site_1/*.html"])
+
+        assert {Path(p).name for p in paths} == {"a.html", "b.html"}
+        root = str(site.resolve())
+        assert set(html_roots.values()) == {root}
+        for p in paths:
+            assert html_roots[p] == root
+
+    def test_html_recursive_glob_maps_same_folder(self, tmp_path, monkeypatch):
+        """``<folder>/**/*.html`` maps files at every depth to the same
+        top-level folder."""
+        site = tmp_path / "data" / "site_1"
+        sub = site / "pages"
+        sub.mkdir(parents=True)
+        (site / "top.html").write_text("x")
+        (sub / "nested.html").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        paths, html_roots = _collect_document_paths(["./data/site_1/**/*.html"])
+
+        assert {Path(p).name for p in paths} == {"top.html", "nested.html"}
+        assert set(html_roots.values()) == {str(site.resolve())}
+
+    def test_html_missing_folder_skipped_with_warning(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A nonexistent HTML folder is skipped with a warning."""
+        monkeypatch.chdir(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            paths, html_roots = _collect_document_paths(["./nope/*.html"])
+
+        assert paths == []
+        assert html_roots == {}
+        assert any(
+            "HTML folder not found" in r.getMessage()
+            and "./nope/*.html" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_bare_html_file_maps_to_parent_folder(self, tmp_path):
+        """A bare .html entry is collected; its set is the resolved parent
+        folder (open question 1)."""
+        site = tmp_path / "site_1"
+        site.mkdir()
+        page = site / "page.html"
+        page.write_text("x")
+
+        paths, html_roots = _collect_document_paths([str(page)])
+
+        assert paths == [str(page.resolve())]
+        assert html_roots == {str(page.resolve()): str(site.resolve())}
+
+    def test_bare_file_and_folder_glob_share_one_set(self, tmp_path, monkeypatch):
+        """A bare file inside the same folder as an HTML glob entry maps to
+        the same resolved folder, so both forms join one source set."""
+        site = tmp_path / "site_1"
+        site.mkdir()
+        (site / "a.html").write_text("x")
+        (site / "b.html").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        paths, html_roots = _collect_document_paths(
+            [str(site / "a.html"), "./site_1/*.html"]
+        )
+
+        # a.html is de-duplicated: one entry in paths, one set root
+        assert len(paths) == 2
+        assert set(html_roots.values()) == {str(site.resolve())}
+        assert html_roots[str((site / "a.html").resolve())] == str(site.resolve())
+
+    def test_conflicting_roots_warn_and_last_entry_wins(self, tmp_path, monkeypatch, caplog):
+        """The same file reached through a recursive glob (root ``data``)
+        and a bare path (root ``data/site_1``) conflicts: the last entry
+        wins, and a warning names both roots."""
+        site = tmp_path / "data" / "site_1"
+        site.mkdir(parents=True)
+        (site / "a.html").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        with caplog.at_level(logging.WARNING):
+            paths, html_roots = _collect_document_paths(
+                ["./data/**/*.html", str(site / "a.html")]
+            )
+
+        assert len(paths) == 1  # de-duplicated
+        # Last entry (the bare path) wins the root assignment.
+        assert html_roots[str((site / "a.html").resolve())] == str(site.resolve())
+        assert any("two source roots" in r.getMessage() for r in caplog.records)
+
+    def test_bare_html_missing_file_skipped_with_warning(self, tmp_path, caplog):
+        """A bare .html entry whose file does not exist is skipped with a
+        warning."""
+        with caplog.at_level(logging.WARNING):
+            paths, html_roots = _collect_document_paths([str(tmp_path / "nope.html")])
+
+        assert paths == []
+        assert html_roots == {}
+        assert any("nope.html" in r.getMessage() for r in caplog.records)
+
+    def test_glob_matching_no_pdfs_warns(self, tmp_path, monkeypatch, caplog):
+        """A glob that matches files but no PDFs logs a typo warning
+        naming the entry."""
+        (tmp_path / "a.txt").write_text("x")
+        monkeypatch.chdir(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            paths, _ = _collect_document_paths(["*.txt"])
+
+        assert paths == []
+        assert any("*.txt" in r.getMessage() for r in caplog.records)
+
+    def test_htm_glob_warns_not_collected(self, tmp_path, monkeypatch, caplog):
+        """A ``*.htm``-shaped glob is not collected (open question 1) and
+        logs an explanatory warning."""
+        (tmp_path / "a.htm").write_text("x")
+        monkeypatch.chdir(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            paths, html_roots = _collect_document_paths(["*.htm"])
+
+        assert paths == []
+        assert html_roots == {}
+        assert any("not collected" in r.getMessage() for r in caplog.records)
+
+    def test_bare_htm_file_warns_not_collected(self, tmp_path, caplog):
+        """A bare ``.htm`` file is not collected (open question 1) and
+        logs an explanatory warning — consistent with the ``*.htm`` glob
+        warning."""
+        (tmp_path / "page.htm").write_text("x")
+        with caplog.at_level(logging.WARNING):
+            paths, html_roots = _collect_document_paths([str(tmp_path / "page.htm")])
+
+        assert paths == []
+        assert html_roots == {}
+        assert any(
+            "page.htm" in r.getMessage() and "not collected" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_generic_glob_still_collects_pdfs_only(self, tmp_path, monkeypatch):
+        """A generic (non-HTML-shaped) glob keeps the PDF semantics: it
+        collects the .pdf matches and nothing else."""
+        data = tmp_path / "data"
+        data.mkdir()
+        (data / "a.pdf").write_text("x")
+        (data / "b.html").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        paths, html_roots = _collect_document_paths(["./data/*"])
+
+        assert [Path(p).name for p in paths] == ["a.pdf"]
+        assert html_roots == {}
+
+    def test_directory_entry_collects_pdfs_only(self, tmp_path):
+        """A directory entry keeps the PDF semantics: HTML files inside
+        are not collected (only explicit ``<folder>/*.html`` entries are)."""
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "a.pdf").write_text("x")
+        (site / "b.html").write_text("x")
+
+        paths, html_roots = _collect_document_paths([str(site)])
+
+        assert [Path(p).name for p in paths] == ["a.pdf"]
+        assert html_roots == {}
+
+    def test_mixed_inputs_sorted_and_deduplicated(self, tmp_path, monkeypatch):
+        """Mixed PDF + HTML entries are sorted and de-duplicated."""
+        site = tmp_path / "s"
+        site.mkdir()
+        (site / "a.html").write_text("x")
+        (site / "b.html").write_text("x")
+        (tmp_path / "z.pdf").write_text("x")
+        (tmp_path / "m.pdf").write_text("x")
+        monkeypatch.chdir(tmp_path)
+
+        paths, _ = _collect_document_paths(
+            [str(site / "b.html"), "./s/*.html", "z.pdf", "m.pdf", str(site / "b.html")]
+        )
+
+        assert len(paths) == 4
+        assert paths == sorted(paths)
 
 
 # ------------------------------------------------------------------
@@ -291,6 +494,50 @@ class TestPrintSummary:
 
 
 # ------------------------------------------------------------------
+# _group_html_sets tests (plan Task 8)
+# ------------------------------------------------------------------
+
+
+class TestGroupHtmlSets:
+    """Tests for the _group_html_sets helper."""
+
+    def test_same_folder_files_form_one_set(self):
+        paths = ["/data/site_1/a.html", "/data/site_1/b.html"]
+        roots = {
+            "/data/site_1/a.html": "/data/site_1",
+            "/data/site_1/b.html": "/data/site_1",
+        }
+        sets = _group_html_sets(paths, roots)
+        assert [s.root for s in sets] == ["/data/site_1"]
+        assert sets[0].files == ["/data/site_1/a.html", "/data/site_1/b.html"]
+
+    def test_distinct_folders_form_distinct_sets(self):
+        paths = ["/data/site_1/a.html", "/data/site_2/b.html"]
+        roots = {
+            "/data/site_1/a.html": "/data/site_1",
+            "/data/site_2/b.html": "/data/site_2",
+        }
+        sets = _group_html_sets(paths, roots)
+        assert [s.root for s in sets] == ["/data/site_1", "/data/site_2"]
+        assert sets[0].files == ["/data/site_1/a.html"]
+        assert sets[1].files == ["/data/site_2/b.html"]
+
+    def test_set_order_follows_sorted_path_list(self):
+        paths = ["/data/a/x.html", "/data/b/y.html", "/data/a/z.html"]
+        roots = {
+            "/data/a/x.html": "/data/a",
+            "/data/b/y.html": "/data/b",
+            "/data/a/z.html": "/data/a",
+        }
+        sets = _group_html_sets(paths, roots)
+        assert [s.root for s in sets] == ["/data/a", "/data/b"]
+        assert sets[0].files == ["/data/a/x.html", "/data/a/z.html"]
+
+    def test_no_html_files_no_sets(self):
+        assert _group_html_sets(["/data/doc.pdf"], {}) == []
+
+
+# ------------------------------------------------------------------
 # run_pipeline tests (mocked components)
 # ------------------------------------------------------------------
 
@@ -327,7 +574,13 @@ class TestRunPipeline:
         )
 
     def _make_chunk(
-        self, path, text="chunk text", chunk_index=0, dense=None, sparse=None
+        self,
+        path,
+        text="chunk text",
+        chunk_index=0,
+        dense=None,
+        sparse=None,
+        source_root="",
     ):
         """Create a Chunk with vectors."""
         from rag_system.ingest.chunking.models import Chunk
@@ -344,6 +597,7 @@ class TestRunPipeline:
             chunk_index=chunk_index,
             dense_vector=dense,
             sparse_vector=sparse,
+            source_root=source_root,
         )
 
     def _make_embed_result(self, n=1, dim=768):
@@ -365,6 +619,9 @@ class TestRunPipeline:
             Override mock return values. Keys:
             - extract_return: value returned by extract_text per file
             - extract_side_effect: callable for extract_text side_effect
+            - html_extract_return: value returned by the HTML processor's
+              extract_text per file
+            - html_extract_side_effect: callable for HTML extract side_effect
             - split_return: value returned by split per file
             - split_side_effect: callable for split side_effect
             - embed_return: MagicMock for embed_texts return
@@ -375,6 +632,8 @@ class TestRunPipeline:
 
         extract_return = mocks.get("extract_return")
         extract_side_effect = mocks.get("extract_side_effect")
+        html_extract_return = mocks.get("html_extract_return")
+        html_extract_side_effect = mocks.get("html_extract_side_effect")
         split_return = mocks.get("split_return")
         split_side_effect = mocks.get("split_side_effect")
         embed_result = mocks.get("embed_result", self._make_embed_result())
@@ -383,6 +642,7 @@ class TestRunPipeline:
 
         with (
             patch.object(main_module, "PDFProcessor") as mock_proc_cls,
+            patch.object(main_module, "HTMLProcessor") as mock_html_cls,
             patch.object(main_module, "TextSplitter") as mock_split_cls,
             patch.object(main_module, "Embedder") as mock_emb_cls,
             patch.object(main_module, "QdrantStore") as mock_store_cls,
@@ -394,6 +654,14 @@ class TestRunPipeline:
             elif extract_return is not None:
                 proc_mock.extract_text.return_value = extract_return
             mock_proc_cls.return_value = proc_mock
+
+            # HTML processor mock (called only for .html documents)
+            html_proc_mock = MagicMock()
+            if html_extract_side_effect:
+                html_proc_mock.extract_text.side_effect = html_extract_side_effect
+            elif html_extract_return is not None:
+                html_proc_mock.extract_text.return_value = html_extract_return
+            mock_html_cls.return_value = html_proc_mock
 
             # Splitter mock
             split_mock = MagicMock()
@@ -417,6 +685,11 @@ class TestRunPipeline:
             store_mock.upsert_chunks.return_value = UpsertResult(
                 upserted=upsert_count, skipped=[], total=upsert_count
             )
+            # Deletion mocks return 0: a bare MagicMock return value
+            # would be truthy and logged via ``%d``, raising a logging
+            # error on every deletion.
+            store_mock.delete_chunks_by_file_path.return_value = 0
+            store_mock.delete_chunks_by_source_root.return_value = 0
             mock_store_cls.return_value = store_mock
 
             return main_module.run_pipeline(config)
@@ -542,6 +815,397 @@ class TestRunPipeline:
         assert summary["vectors_stored"] == 1
         assert len(summary["errors"]) == 1
         assert "/test/bad.pdf" in summary["errors"][0]["file"]
+
+    def test_html_document_end_to_end(self, tmp_path):
+        """An HTML document flows through the same pipeline stages as a
+        PDF; each HTML document counts as exactly one page."""
+        page = (tmp_path / "page.html").resolve()
+        page.write_text("<html><body>hi</body></html>")
+        config = self._make_config(documents=[str(page)])
+        pages = [self._make_page(str(page), text="# Heading")]
+        chunks = [self._make_chunk(str(page))]
+
+        summary = self._run_pipeline_with_mocks(
+            config,
+            html_extract_return=pages,
+            split_return=chunks,
+            embed_result=self._make_embed_result(),
+            upsert_count=1,
+        )
+
+        assert summary["documents_processed"] == 1
+        assert summary["total_pages"] == 1
+        assert summary["total_chunks"] == 1
+        assert summary["vectors_stored"] == 1
+        assert summary["errors"] == []
+
+    def test_mixed_run_dispatches_each_file_to_its_processor(self, tmp_path):
+        """A mixed run must call the PDF processor only for .pdf files
+        and the HTML processor only for .html files."""
+        pdf_file = (tmp_path / "a.pdf").resolve()
+        pdf_file.write_bytes(b"%PDF-1.4")
+        site = tmp_path / "site"
+        site.mkdir()
+        html_file = (site / "b.html").resolve()
+        html_file.write_text("<html><body>hi</body></html>")
+        config = self._make_config(
+            documents=[str(pdf_file), str(html_file)],
+        )
+
+        def pdf_extract(path):
+            return [self._make_page(path)]
+
+        def html_extract(path):
+            return [self._make_page(path, text="# Heading")]
+
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_pdf_cls,
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            pdf_proc = MagicMock()
+            pdf_proc.extract_text.side_effect = pdf_extract
+            mock_pdf_cls.return_value = pdf_proc
+
+            html_proc = MagicMock()
+            html_proc.extract_text.side_effect = html_extract
+            mock_html_cls.return_value = html_proc
+
+            split_mock = MagicMock()
+            split_mock.split.return_value = [self._make_chunk("/test/x")]
+            mock_split_cls.return_value = split_mock
+
+            emb_mock = MagicMock()
+            emb_mock.embed_texts.return_value = self._make_embed_result(n=1)
+            mock_emb_cls.return_value = emb_mock
+
+            store_mock = MagicMock()
+            store_mock.create_or_load_collection.return_value = None
+            store_mock.delete_chunks_by_file_path.return_value = 0
+            store_mock.delete_chunks_by_source_root.return_value = 0
+            store_mock.upsert_chunks.return_value = UpsertResult(
+                upserted=1, skipped=[], total=1
+            )
+            mock_store_cls.return_value = store_mock
+
+            summary = run_pipeline(config)
+
+        assert [c.args[0] for c in pdf_proc.extract_text.call_args_list] == [
+            str(pdf_file)
+        ]
+        assert [c.args[0] for c in html_proc.extract_text.call_args_list] == [
+            str(html_file)
+        ]
+        assert summary["documents_processed"] == 2
+        assert summary["vectors_stored"] == 2
+        assert summary["errors"] == []
+
+    def test_html_extraction_failure_recorded_and_run_continues(self, tmp_path):
+        """A failing HTML document must be recorded as an error without
+        stopping the run."""
+        bad = (tmp_path / "bad.html").resolve()
+        bad.write_text("<html><body>hi</body></html>")
+        good = (tmp_path / "good.html").resolve()
+        good.write_text("<html><body>hi</body></html>")
+        config = self._make_config(
+            documents=[str(bad), str(good)],
+        )
+
+        def html_extract(path):
+            if "bad" in path:
+                raise ValueError("parse failure")
+            return [self._make_page(path)]
+
+        summary = self._run_pipeline_with_mocks(
+            config,
+            html_extract_side_effect=html_extract,
+            split_return=[self._make_chunk("/test/good.html")],
+            embed_result=self._make_embed_result(n=1),
+            upsert_count=1,
+        )
+
+        assert len(summary["errors"]) == 1
+        assert summary["errors"][0]["file"] == str(bad)
+        assert "parse failure" in summary["errors"][0]["error"]
+        assert summary["documents_processed"] == 1
+        assert summary["vectors_stored"] == 1
+
+    # ------------------------------------------------------------------
+    # HTML source sets: source_root + set-based deletion (Task 8)
+    # ------------------------------------------------------------------
+
+    def test_html_set_deletes_each_file_then_sweeps_orphans(self, tmp_path):
+        """A set of two HTML files deletes each file's stale chunks by
+        file path (the per-file safety invariant), upserts, and then
+        sweeps the set's orphans once — with the resolved set folder and
+        the set's own files excluded; every upserted chunk carries the
+        folder as its source_root."""
+        site = tmp_path / "site_1"
+        site.mkdir()
+        page_a = site / "a.html"
+        page_a.write_text("<html><body>a</body></html>")
+        page_b = site / "b.html"
+        page_b.write_text("<html><body>b</body></html>")
+        root = str(site.resolve())
+        config = self._make_config(documents=[str(page_a), str(page_b)])
+
+        events: list[str] = []
+        upserted_chunks: list = []
+
+        def html_extract(path):
+            return [self._make_page(path, text="body text")]
+
+        def split_side_effect(pages):
+            # Emulate the real splitter propagating source_root from
+            # pages onto chunks.
+            return [
+                self._make_chunk(p.file_path, source_root=p.source_root)
+                for p in pages
+            ]
+
+        def upsert_side_effect(chunks, **kwargs):
+            events.append("upsert")
+            upserted_chunks.extend(chunks)
+            return UpsertResult(upserted=len(chunks), skipped=[], total=len(chunks))
+
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor"),
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            html_proc = mock_html_cls.return_value
+            html_proc.extract_text.side_effect = html_extract
+            mock_split_cls.return_value.split.side_effect = split_side_effect
+            emb_mock = mock_emb_cls.return_value
+            emb_mock.embed_texts.return_value = self._make_embed_result(n=1)
+
+            store_mock = mock_store_cls.return_value
+            store_mock.create_or_load_collection.return_value = None
+            store_mock.delete_chunks_by_file_path.side_effect = (
+                lambda fp: (events.append(f"delete_file:{fp}"), 0)[1]
+            )
+            store_mock.delete_chunks_by_source_root.side_effect = (
+                lambda r, exclude_file_paths=None: (
+                    events.append(f"delete:{r}"), 3
+                )[1]
+            )
+            store_mock.upsert_chunks.side_effect = upsert_side_effect
+
+            summary = run_pipeline(config)
+
+        assert summary["errors"] == []
+        assert summary["vectors_stored"] == 2
+        a = str(page_a.resolve())
+        b = str(page_b.resolve())
+        # Per-file stale deletion before each upsert; one orphan sweep
+        # per set, after the set's last upsert.
+        assert events == [
+            f"delete_file:{a}",
+            "upsert",
+            f"delete_file:{b}",
+            "upsert",
+            f"delete:{root}",
+        ]
+        # The sweep matches the set root but excludes the set's own
+        # files (renamed/removed files' chunks are what it removes).
+        store_mock.delete_chunks_by_source_root.assert_called_once_with(
+            root, exclude_file_paths=[a, b]
+        )
+        # Both upserted chunks carry the set identity.
+        assert [c.source_root for c in upserted_chunks] == [root, root]
+
+    def test_pdf_and_html_units_use_their_own_deletion(self, tmp_path):
+        """In a mixed run, both files are deleted per file by file path
+        (the per-file safety invariant); the HTML set is additionally
+        swept by source_root (orphan cleanup) with its own file
+        excluded — never with the "" root PDFs store (the Decision 7
+        empty-string guard)."""
+        pdf = tmp_path / "doc.pdf"
+        pdf.write_bytes(b"%PDF-1.4")
+        site = tmp_path / "site_1"
+        site.mkdir()
+        page = site / "a.html"
+        page.write_text("<html><body>a</body></html>")
+        root = str(site.resolve())
+        config = self._make_config(documents=[str(pdf), str(page)])
+
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            proc_mock = mock_proc_cls.return_value
+            proc_mock.extract_text.side_effect = lambda p: [self._make_page(p)]
+            html_proc = mock_html_cls.return_value
+            html_proc.extract_text.side_effect = lambda p: [self._make_page(p)]
+            mock_split_cls.return_value.split.return_value = [self._make_chunk("/x")]
+            emb_mock = mock_emb_cls.return_value
+            emb_mock.embed_texts.return_value = self._make_embed_result(n=1)
+
+            store_mock = mock_store_cls.return_value
+            store_mock.create_or_load_collection.return_value = None
+            store_mock.delete_chunks_by_file_path.return_value = 0
+            store_mock.delete_chunks_by_source_root.return_value = 0
+            store_mock.upsert_chunks.return_value = UpsertResult(
+                upserted=1, skipped=[], total=1
+            )
+
+            run_pipeline(config)
+
+        # Both files are deleted per file by file path (PDF first: the
+        # document list is sorted).
+        file_paths = [
+            c.args[0] for c in store_mock.delete_chunks_by_file_path.call_args_list
+        ]
+        assert file_paths == [str(pdf.resolve()), str(page.resolve())]
+        # The HTML set's orphan sweep runs once, by source root, and
+        # excludes the set's own file — never the "" root PDFs store.
+        roots = [c.args[0] for c in store_mock.delete_chunks_by_source_root.call_args_list]
+        assert roots == [root]
+        assert "" not in roots
+        assert store_mock.delete_chunks_by_source_root.call_args.kwargs[
+            "exclude_file_paths"
+        ] == [str(page.resolve())]
+
+    def test_failing_html_file_keeps_its_chunks(self, tmp_path):
+        """A file that fails extraction is never per-file deleted, and
+        the set's orphan sweep excludes it — its existing chunks are
+        kept (the safety invariant: per-file blast radius only)."""
+        page = tmp_path / "page.html"
+        page.write_text("<html><body>x</body></html>")
+        root = str(page.resolve().parent)
+        config = self._make_config(documents=[str(page)])
+
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor"),
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            html_proc = mock_html_cls.return_value
+            html_proc.extract_text.side_effect = FileNotFoundError("gone")
+            mock_split_cls.return_value.split.return_value = [self._make_chunk("/x")]
+            emb_mock = mock_emb_cls.return_value
+            emb_mock.embed_texts.return_value = self._make_embed_result(n=1)
+
+            store_mock = mock_store_cls.return_value
+            store_mock.create_or_load_collection.return_value = None
+            store_mock.delete_chunks_by_source_root.return_value = 5
+            store_mock.upsert_chunks.return_value = UpsertResult(
+                upserted=1, skipped=[], total=1
+            )
+
+            summary = run_pipeline(config)
+
+        store_mock.delete_chunks_by_file_path.assert_not_called()
+        # The orphan sweep runs but excludes the failed file: only
+        # chunks of files no longer in the set (renamed/removed) are
+        # swept, the failed file's old chunks survive.
+        store_mock.delete_chunks_by_source_root.assert_called_once_with(
+            root, exclude_file_paths=[str(page.resolve())]
+        )
+        store_mock.upsert_chunks.assert_not_called()
+        assert len(summary["errors"]) == 1
+        assert summary["errors"][0]["file"] == str(page.resolve())
+
+    def test_partial_html_set_run_continues_and_orphans_swept(self, tmp_path):
+        """Within a set, a failing file keeps its old chunks (no
+        per-file deletion for it); the good file is deleted per file
+        before its upsert; each set's orphans are swept exactly once,
+        after the set's files and with the set's own files excluded; and
+        the run continues to the next set."""
+        site1 = tmp_path / "s1"
+        site1.mkdir()
+        bad = site1 / "bad.html"
+        bad.write_text("x")
+        good = site1 / "good.html"
+        good.write_text("x")
+        site2 = tmp_path / "s2"
+        site2.mkdir()
+        other = site2 / "c.html"
+        other.write_text("x")
+        root1 = str(site1.resolve())
+        root2 = str(site2.resolve())
+        config = self._make_config(
+            documents=[str(bad), str(good), str(other)]
+        )
+
+        events: list[str] = []
+
+        def html_extract(path):
+            if "bad" in Path(path).name:
+                raise ValueError("decode failed")
+            return [self._make_page(path)]
+
+        def split_side_effect(pages):
+            return [
+                self._make_chunk(p.file_path, source_root=p.source_root)
+                for p in pages
+            ]
+
+        def upsert_side_effect(chunks, **kwargs):
+            events.append("upsert")
+            return UpsertResult(upserted=len(chunks), skipped=[], total=len(chunks))
+
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor"),
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder") as mock_emb_cls,
+            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+        ):
+            html_proc = mock_html_cls.return_value
+            html_proc.extract_text.side_effect = html_extract
+            mock_split_cls.return_value.split.side_effect = split_side_effect
+            emb_mock = mock_emb_cls.return_value
+            emb_mock.embed_texts.return_value = self._make_embed_result(n=1)
+
+            store_mock = mock_store_cls.return_value
+            store_mock.create_or_load_collection.return_value = None
+            store_mock.delete_chunks_by_file_path.side_effect = (
+                lambda fp: (events.append(f"delete_file:{fp}"), 0)[1]
+            )
+            store_mock.delete_chunks_by_source_root.side_effect = (
+                lambda r, exclude_file_paths=None: (
+                    events.append(f"delete:{r}"), 0
+                )[1]
+            )
+            store_mock.upsert_chunks.side_effect = upsert_side_effect
+
+            summary = run_pipeline(config)
+
+        bad_path = str(bad.resolve())
+        good_path = str(good.resolve())
+        other_path = str(other.resolve())
+        # The bad file fails before any deletion of its own; the good
+        # file is deleted per file; each set's orphans are swept exactly
+        # once, after the set's files.
+        assert events == [
+            f"delete_file:{good_path}",
+            "upsert",
+            f"delete:{root1}",
+            f"delete_file:{other_path}",
+            "upsert",
+            f"delete:{root2}",
+        ]
+        sweeps = store_mock.delete_chunks_by_source_root.call_args_list
+        assert [c.args[0] for c in sweeps] == [root1, root2]
+        # Each sweep excludes its set's own files (the bad file among
+        # them — its old chunks are kept).
+        assert sweeps[0].kwargs["exclude_file_paths"] == sorted(
+            [bad_path, good_path]
+        )
+        assert sweeps[1].kwargs["exclude_file_paths"] == [other_path]
+        assert len(summary["errors"]) == 1
+        assert summary["errors"][0]["file"] == bad_path
+        assert summary["documents_processed"] == 2
 
     def test_empty_chunks_skipped(self):
         """Pages that produce no chunks should be skipped."""
@@ -796,7 +1460,7 @@ class TestRunPipeline:
 
                 store_mock = MagicMock()
                 store_mock.create_or_load_collection.return_value = None
-                store_mock.upsert_chunks.side_effect = lambda chunks: UpsertResult(
+                store_mock.upsert_chunks.side_effect = lambda chunks, **kwargs: UpsertResult(
                     upserted=len(chunks), skipped=[], total=len(chunks)
                 )
                 mock_store_cls.return_value = store_mock
@@ -1017,8 +1681,7 @@ class TestRunPipeline:
         processor = PDFProcessor()
         try:
             processor.extract_text(str(bad_pdf))
-        except Exception as exc:  # noqa: B035
-            assert isinstance(exc, PdfminerException)
+        except PdfminerException as exc:
             assert not isinstance(exc, ValueError)
             assert isinstance(exc.args[0], PDFException)
         else:
@@ -1446,14 +2109,38 @@ class TestPipelineWiring:
         with (
             patch("rag_system.ingest.pipeline.PDFProcessor") as mock_proc_cls,
             patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
-            patch("rag_system.ingest.pipeline.Embedder") as mock_embed_cls,
-            patch("rag_system.ingest.pipeline.QdrantStore") as mock_store_cls,
+            patch("rag_system.ingest.pipeline.Embedder"),
+            patch("rag_system.ingest.pipeline.QdrantStore"),
         ):
             mock_proc_cls.return_value.extract_text.return_value = []
             mock_split_cls.return_value.split.return_value = []
             run_pipeline(config)
 
         mock_proc_cls.assert_called_once_with(heading_size_ratio=1.5)
+
+    def test_html_config_reaches_html_processor(self, tmp_path):
+        page = (tmp_path / "page.html").resolve()
+        page.write_text("<html><body>hi</body></html>")
+        config = Config.model_validate(
+            {
+                "documents": [str(page)],
+                "html": {"strip_tags": ["nav"], "strip_classes": ["ad"]},
+            }
+        )
+        with (
+            patch("rag_system.ingest.pipeline.PDFProcessor"),
+            patch("rag_system.ingest.pipeline.HTMLProcessor") as mock_html_cls,
+            patch("rag_system.ingest.pipeline.TextSplitter") as mock_split_cls,
+            patch("rag_system.ingest.pipeline.Embedder"),
+            patch("rag_system.ingest.pipeline.QdrantStore"),
+        ):
+            mock_html_cls.return_value.extract_text.return_value = []
+            mock_split_cls.return_value.split.return_value = []
+            run_pipeline(config)
+
+        mock_html_cls.assert_called_once_with(
+            strip_tags=["nav"], strip_classes=["ad"]
+        )
 
 
 # ------------------------------------------------------------------

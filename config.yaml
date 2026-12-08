@@ -5,6 +5,7 @@
 # Documents to process (absolute or relative paths)
 documents:
   - ./data/*.pdf
+  # - ./data/site_1/*.html   # HTML set: <folder>/*.html — the folder is the set's identity
 
 # Chunking settings
 chunking:
@@ -12,8 +13,13 @@ chunking:
   chunk_size: 500            # target chunk size in characters
   overlap: 50                # overlap between consecutive chunks in characters
   max_chunk_size: 1000       # hard limit — chunk will be split if exceeded
-  heading_size_ratio: 1.2    # heading_aware only: word is a heading candidate if its font
+  heading_size_ratio: 1.2    # (PDF) heading_aware only: word is a heading candidate if its font
                              # height >= body height × this (raise to ~1.5 for low-contrast docs)
+
+# HTML ingestion settings
+html:
+  strip_tags: []        # e.g. [nav, footer, aside] — element + subtree removed
+  strip_classes: []     # e.g. [breadcrumb, sidebar, ad] — element + subtree removed
 
 # Embedding settings
 embedding:

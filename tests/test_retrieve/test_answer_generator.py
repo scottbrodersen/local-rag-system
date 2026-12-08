@@ -16,7 +16,13 @@ from types import SimpleNamespace
 import openai
 import pytest
 
-from rag_system.config import Config, ContextConfig, LLMConfig, RetrievalConfig, SearchConfig
+from rag_system.config import (
+    Config,
+    ContextConfig,
+    LLMConfig,
+    RetrievalConfig,
+    SearchConfig,
+)
 from rag_system.ingest.embedding.embedder import EmbeddingResult
 from rag_system.retrieve.agent.answer_generator import (
     LLM_UNAVAILABLE_MESSAGE,

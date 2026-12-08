@@ -2,7 +2,7 @@
 
 A local retrieval-augmented generation (RAG) system with two workflows:
 
-- **Ingest** — reads PDF documents, splits them into semantically coherent chunks, embeds them (dense + sparse) through a local OpenAI-compatible embedding server, and stores them in an in-process Qdrant vector database.
+- **Ingest** — reads PDF **and HTML** documents, splits them into semantically coherent chunks, embeds them (dense + sparse) through a local OpenAI-compatible embedding server, and stores them in an in-process Qdrant vector database.
 - **Retrieve** — an interactive Q&A console that answers questions about the ingested documents: hybrid dense/sparse search merged with Reciprocal Rank Fusion, optional LLM re-ranking, and a local LLM that produces grounded, cited, streamed answers with multi-turn conversation memory.
 
 Everything runs against local, OpenAI-compatible model servers (e.g. llama.cpp's `llama-server`, vLLM, or llamafile) — no cloud APIs required.
@@ -11,7 +11,9 @@ Everything runs against local, OpenAI-compatible model servers (e.g. llama.cpp's
 flowchart LR
     subgraph Ingest["Ingest (rag_system/ingest)"]
         PDF[PDF files] --> EXTRACT[PDFProcessor<br/>text + headings]
+        HTML[HTML files] --> HPROC[HTMLProcessor<br/>strip by tag/class → Markdown]
         EXTRACT --> SPLIT[TextSplitter<br/>chunking strategy]
+        HPROC --> SPLIT
         SPLIT --> EMB[Embedder<br/>dense + sparse]
         EMB --> QD[(Qdrant<br/>rag_chunks)]
     end
@@ -49,11 +51,11 @@ python3 -m venv .venv
 
 ```bash
 make server         # start the local model server (llama-server, port 9931)
-python main.py ingest      # chunk + embed PDFs into Qdrant
+python main.py ingest      # chunk + embed PDFs and HTML documents into Qdrant
 python main.py retrieve    # start the interactive Q&A console
 ```
 
-`make server` runs llama-server with a local `models.ini` preset — that file is gitignored, so create it to point at your own model files. Any OpenAI-compatible server works instead, as long as it serves the endpoints configured in `config.yaml`. Both workflows read their settings from `config.yaml` at the project root. The shipped file points at `http://localhost:9931/v1` and `./qdrant_data`; its `documents` list is a placeholder — add your own PDFs there or override with `--documents`.
+`make server` runs llama-server with a local `models.ini` preset — that file is gitignored, so create it to point at your own model files. Any OpenAI-compatible server works instead, as long as it serves the endpoints configured in `config.yaml`. Both workflows read their settings from `config.yaml` at the project root. The shipped file points at `http://localhost:9931/v1` and `./qdrant_data`; its `documents` list points at the sample PDF in `data/` — replace it with your own PDFs and HTML folder globs, or override with `--documents`.
 
 ## CLI
 
@@ -69,7 +71,7 @@ The first argument selects the command; every argument after it is forwarded ver
 
 | Command | Description | Forwards to |
 | --- | --- | --- |
-| `ingest` | Chunk PDFs and store them in Qdrant | `rag_system.ingest.pipeline.main` |
+| `ingest` | Chunk PDFs and HTML documents and store them in Qdrant | `rag_system.ingest.pipeline.main` |
 | `retrieve` | Interactive Q&A console over ingested documents | `rag_system.retrieve.console.main` |
 
 ### `ingest` options
@@ -77,7 +79,7 @@ The first argument selects the command; every argument after it is forwarded ver
 | Option | Description |
 | --- | --- |
 | `--config CONFIG` | Path to config file (default: auto-detect `config.yaml` in the project root) |
-| `--documents [DOCUMENTS ...]` | Override document paths from the config (file, directory, or glob pattern) |
+| `--documents [DOCUMENTS ...]` | Override document paths from the config (PDF files, directories, and glob patterns; HTML as folder globs like `./data/site_1/*.html` or bare `.html` files) |
 | `-v`, `--verbose` | Enable debug logging |
 
 ### `retrieve` options
@@ -101,6 +103,9 @@ Run `python main.py <command> --help` for command-specific help.
 ```bash
 python main.py ingest
 python main.py ingest --documents ./data/*.pdf -v
+python main.py ingest --documents './data/site_1/*.html'   # quoted: the shell passes the glob to Python
+# Unquoted (./data/site_1/*.html) works too — the shell expands it into bare
+# file paths, which are accepted and join the same set.
 python main.py retrieve
 python main.py retrieve --config /path/to/config.yaml
 ```
@@ -123,17 +128,20 @@ Both workflows are configured through the single `config.yaml` at the project ro
 
 | Section | Used by | Controls |
 | --- | --- | --- |
-| `documents` | ingest | Paths to process (files, directories, glob patterns) |
+| `documents` | ingest | Paths to process (PDF files, directories, glob patterns; HTML folder globs and bare `.html` files) |
 | `chunking` | ingest | Splitting strategy, chunk size, overlap, heading detection |
+| `html` | ingest | Tags/classes stripped from every HTML document before Markdown conversion |
 | `embedding` | both | OpenAI-compatible endpoint, model, batch size, sparse vectors |
 | `qdrant` | both | Storage path, collection name, vector size, distance metric |
 | `retrieve` | retrieve | Chat LLM, hybrid search, conversation memory |
+
+**HTML sets and re-ingest.** HTML documents are configured as folder globs (`./data/site_1/*.html`, or `./data/site_1/**/*.html` for nested pages); a bare `.html` file entry joins the set of its parent folder, and the resolved folder is stored in every chunk's `source_root` payload field. On re-ingest, each file's old chunks are deleted per file and a post-set sweep removes orphans from renamed or removed pages — see the ingest README's [HTML Source Sets](rag_system/ingest/README.md#html-source-sets) for the full mechanism and safety guards. A missing folder or a non-existent HTML file is skipped with a warning.
 
 Full configuration references — defaults, validation rules, and guidance for each knob — live in the package READMEs below.
 
 ## Package Documentation
 
-- **[Ingest package](rag_system/ingest/README.md)** — pipeline architecture, chunking strategy guide, document update strategy, logging, error handling, and the full `documents` / `chunking` / `embedding` / `qdrant` configuration reference.
+- **[Ingest package](rag_system/ingest/README.md)** — pipeline architecture, chunking strategy guide, document update strategy, logging, error handling, and the full `documents` / `chunking` / `html` / `embedding` / `qdrant` configuration reference.
 - **[Retrieve package](rag_system/retrieve/README.md)** — search architecture (hybrid legs, RRF, re-ranking), conversation memory and compaction, failure behavior, and the full `retrieve` configuration reference.
 
 ## Makefile Targets

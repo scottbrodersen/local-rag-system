@@ -22,7 +22,6 @@ from rag_system.retrieve.search.errors import EmbeddingError, VectorStoreError
 from rag_system.retrieve.search.hybrid_search import HybridSearcher
 from rag_system.retrieve.search.models import SearchResult, SearchResults
 
-
 # ---------------------------------------------------------------------------
 # Fakes / helpers
 # ---------------------------------------------------------------------------
@@ -119,7 +118,7 @@ def _hit(
 
 
 def _config(**overrides) -> SearchConfig:
-    kwargs = dict(top_k_dense=10, top_k_sparse=10, final_k=5)
+    kwargs = {"top_k_dense": 10, "top_k_sparse": 10, "final_k": 5}
     kwargs.update(overrides)
     return SearchConfig(**kwargs)
 

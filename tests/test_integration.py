@@ -74,7 +74,7 @@ def _server_available() -> bool:
         client = OpenAI(api_key="not-needed", base_url=API_URL, timeout=5.0)
         names = {m.id for m in client.models.list().data}
         return EMBED_MODEL in names and CHAT_MODEL in names
-    except Exception:
+    except Exception:  # noqa: BLE001 - availability probe: any failure means "server not ready"
         return False
 
 

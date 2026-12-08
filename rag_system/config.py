@@ -9,8 +9,8 @@ import yaml
 from pydantic import field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
-    SettingsConfigDict,
     PydanticBaseSettingsSource,
+    SettingsConfigDict,
 )
 from pydantic_settings.sources import YamlConfigSettingsSource
 
@@ -40,6 +40,23 @@ class ChunkingConfig(BaseSettings):
         if value <= 1.0:
             raise ValueError(f"heading_size_ratio must be > 1.0, got {value}")
         return value
+
+
+class HtmlConfig(BaseSettings):
+    """Settings for HTML document ingestion.
+
+    strip_tags / strip_classes name elements to remove (with their entire
+    subtree) before Markdown conversion. Tag names are matched
+    case-insensitively (lxml lowercases HTML tags); class names are
+    matched case-sensitively, as in CSS. Elements listed in both are
+    removed once. Built-in non-content elements (head, title, script,
+    style, noscript, template) are always stripped regardless of config.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore")
+
+    strip_tags: list[str] = []
+    strip_classes: list[str] = []
 
 
 class EmbeddingConfig(BaseSettings):
@@ -141,9 +158,7 @@ class SearchConfig(BaseSettings):
     @classmethod
     def _confidence_in_range(cls, value: float) -> float:
         if not 0.0 <= value <= 1.0:
-            raise ValueError(
-                f"min_confidence must be within [0, 1], got {value}"
-            )
+            raise ValueError(f"min_confidence must be within [0, 1], got {value}")
         return value
 
 
@@ -188,9 +203,7 @@ class ContextConfig(BaseSettings):
     @classmethod
     def _threshold_in_range(cls, value: float) -> float:
         if not 0.0 < value <= 1.0:
-            raise ValueError(
-                f"compaction_threshold must be within (0, 1], got {value}"
-            )
+            raise ValueError(f"compaction_threshold must be within (0, 1], got {value}")
         return value
 
     @model_validator(mode="after")
@@ -239,6 +252,7 @@ class Config(BaseSettings):
 
     documents: list[str] = []
     chunking: ChunkingConfig = ChunkingConfig()
+    html: HtmlConfig = HtmlConfig()
     embedding: EmbeddingConfig = EmbeddingConfig()
     qdrant: QdrantConfig = QdrantConfig()
     retrieve: RetrievalConfig = RetrievalConfig()

@@ -16,6 +16,10 @@ from rag_system.ingest.chunking.models import Chunk, PageChunk
 
 _SENTENCE_END_RE: re.Pattern[str] = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"']|\d)")
 
+# ATX Markdown heading: ``# Title`` … ``###### Title`` (requires the
+# space after the marker run, so ``#comment`` is not a heading).
+_ATX_HEADING_RE: re.Pattern[str] = re.compile(r"^(#{1,6})\s+(.+)$")
+
 
 @dataclass
 class SplitterConfig:
@@ -126,16 +130,32 @@ class HeadingAwareStrategy(BaseStrategy):
         if not text.strip():
             return StrategySplit(chunks=[])
 
+        # Known headings normalized once per call: rule 2 compares every
+        # ATX line against them, so normalizing per line would cost
+        # O(lines x headings) regex passes on large pages.
+        normalized_headings = [
+            (h, self._normalize_markdown_line(h)) for h in headings if h
+        ]
+
         # --- Build section boundaries ----------------------------------
-        sections = self._build_sections(text, headings, cfg)
+        sections = self._build_sections(text, normalized_headings, cfg)
 
         # --- Merge sections into chunks --------------------------------
         return self._merge_to_chunks(sections, cfg)
 
     def _build_sections(
-        self, text: str, headings: list[str], cfg: SplitterConfig
+        self,
+        text: str,
+        normalized_headings: list[tuple[str, str]],
+        cfg: SplitterConfig,
     ) -> list[tuple[str, str]]:
-        """Split text into (heading_label, body) tuples."""
+        """Split text into (heading_label, body) tuples.
+
+        ``normalized_headings`` are the page's known headings as
+        ``(heading, normalized_heading)`` pairs, precomputed once per
+        ``split_text`` call (see there); heading detection compares
+        against them without re-normalizing per line.
+        """
         lines = text.splitlines()
         sections: list[tuple[str, str]] = []
         current_heading: str = ""
@@ -148,7 +168,7 @@ class HeadingAwareStrategy(BaseStrategy):
                 current_lines.append(line)
                 continue
 
-            if self._is_heading_line(stripped, headings):
+            if self._is_heading_line(stripped, normalized_headings):
                 # Finalize previous section
                 if current_lines:
                     sections.append((current_heading, "\n".join(current_lines)))
@@ -164,17 +184,69 @@ class HeadingAwareStrategy(BaseStrategy):
         return sections
 
     @staticmethod
-    def _is_heading_line(line: str, known_headings: list[str]) -> bool:
-        """Check if a line is a heading."""
+    def _normalize_markdown_line(s: str) -> str:
+        """Normalize a Markdown line for comparison against plain-text headings.
+
+        Strips a leading ``#{1,6}`` ATX marker run **only when followed
+        by whitespace** (the ATX form — a literal ``#hashtag`` keeps its
+        ``#``), rewrites ``[text](url)`` links to ``text``, drops ``*``
+        and ``_`` emphasis markers, and collapses whitespace — so a
+        rendered ATX heading such as ``## Chapter *One*: [Links](/x)``
+        compares as ``Chapter One: Links``, matching the processor's
+        plain-text known heading (``get_text(" ", strip=True)`` on the
+        h1–h6 element), and ``# #hashtag`` compares as ``#hashtag``,
+        matching the known heading ``#hashtag``.
+        """
+        line = re.sub(r"^#{1,6}(?=\s)", "", s)
+        line = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line)
+        line = line.replace("*", "").replace("_", "")
+        return " ".join(line.split())
+
+    @staticmethod
+    def _is_heading_line(
+        line: str,
+        known_headings: list[tuple[str, str]],
+    ) -> bool:
+        """Check if a line is a heading.
+
+        Three rules, in order:
+
+        1. The line prefix-matches a processor-provided known heading
+           (``h[:40]`` prefix).
+        2. The line is an ATX Markdown heading (``# `` … ``###### ``) and
+           its normalized remainder prefix-matches a known heading that has
+           been normalized the *same way* (both sides lose emphasis
+           markers, so ``# snake_case part`` matches the known heading
+           ``snake_case part``).  ATX lines only count when a known
+           heading matches: a literal ``# comment`` line in PDF body text
+           (shell prompts, embedded Markdown) is not misdetected, while
+           every HTML h1–h6 line (the processor lists them all in
+           ``known_headings``) is.
+        3. The line matches one of the ``HEADING_MARKERS`` regexes — the
+           pre-HTML fallback for PDF body text.
+
+        ``known_headings`` are ``(heading, normalized_heading)`` pairs
+        precomputed once per ``split_text`` call by the caller, so rule 2
+        never re-normalizes a known heading per line.
+        """
         stripped = line.strip()
         if not stripped:
             return False
         # Match against known headings from PDFProcessor
-        for h in known_headings:
+        for h, _ in known_headings:
             if h and stripped.startswith(h[:40]):  # prefix match
                 return True
-        # todo: why bother?
-        # Also check regex patterns
+        # ATX Markdown heading (from HTML documents): counts only when the
+        # normalized remainder matches a known heading normalized the same
+        # way — the line loses its emphasis markers, so the known heading
+        # must too (else "# snake_case part" would not match "snake_case
+        # part").
+        if _ATX_HEADING_RE.match(stripped):
+            normalized = HeadingAwareStrategy._normalize_markdown_line(stripped)
+            for h, normalized_h in known_headings:
+                if normalized_h and normalized.startswith(normalized_h[:40]):
+                    return True
+        # Regex markers: the pre-HTML fallback for PDF body text
         for pat in HeadingAwareStrategy.HEADING_MARKERS:
             if pat.match(stripped):
                 return True
@@ -393,7 +465,7 @@ class TextSplitter:
         """
         # Group pages by file and compute file hashes
         file_hashes: dict[str, str] = {}
-        all_items: list[tuple[str, str, int, str, str, bool]] = []
+        all_items: list[tuple[str, str, int, str, str, bool, str, str]] = []
 
         for page in pages:
             fp = page.file_path
@@ -411,6 +483,8 @@ class TextSplitter:
                         chunk_text,
                         file_hashes[fp],
                         result.no_overlap[i],
+                        page.source_type,
+                        page.source_root,
                     )
                 )
 
@@ -468,12 +542,14 @@ class TextSplitter:
                     page_number=page.page_number,
                     chunk_index=idx,
                     file_hash=file_hash,
+                    source_type=page.source_type,
+                    source_root=page.source_root,
                 )
             )
         return chunks
 
     def _finalize_chunks(
-        self, items: list[tuple[str, str, int, str, str, bool]]
+        self, items: list[tuple[str, str, int, str, str, bool, str, str]]
     ) -> list[Chunk]:
         """Build final ``Chunk`` list with overlap applied between pages.
 
@@ -484,16 +560,17 @@ class TextSplitter:
         """
         cfg = self.config
         chunks: list[Chunk] = []
-        global_index = 0
 
-        for (
+        for global_index, (
             file_path,
             full_page_text,
             page_number,
             chunk_text,
             file_hash,
             no_overlap,
-        ) in items:
+            source_type,
+            source_root,
+        ) in enumerate(items):
             # Apply overlap: prepend tail of previous chunk
             if chunks and cfg.overlap > 0 and chunks[-1].text and not no_overlap:
                 overlap_text = self._get_overlap(chunks[-1].text, cfg.overlap)
@@ -515,9 +592,10 @@ class TextSplitter:
                     page_number=page_number,
                     chunk_index=global_index,
                     file_hash=file_hash,
+                    source_type=source_type,
+                    source_root=source_root,
                 )
             )
-            global_index += 1
 
         return chunks
 

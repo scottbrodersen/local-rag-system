@@ -207,9 +207,10 @@ The retrieval workflow also depends on two sections owned by `ingest`:
   flag is not consulted at query time), so what matters is whether
   **ingest** ran with `sparse: true` — that is what gives the
   collection a sparse vector space. If ingest ran dense-only, the
-  sparse leg does not quietly find nothing: querying a collection
-  with no sparse space is a hard error, and every question fails with
-  `VectorStoreError`.
+  sparse leg does not quietly find nothing: any question whose query
+  produces keyword tokens fails with `VectorStoreError` (a query with
+  no tokens at all skips the sparse leg and answers from the dense leg
+  alone).
 - **`qdrant`** — `storage_path` and `collection_name` must point at
   the data ingest wrote, and `vector_size` must match (a
   wrong-dimensional query vector is rejected). A mismatched name or

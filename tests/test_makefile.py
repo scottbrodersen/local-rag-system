@@ -22,6 +22,7 @@ def _make(*args: str) -> subprocess.CompletedProcess:
         text=True,
         cwd=PROJECT_ROOT,
         timeout=60,
+        check=True,
     )
 
 
